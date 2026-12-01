@@ -38,7 +38,7 @@
         "phase": {"$ref": "#/$defs/line"},
         "tier": {"$ref": "#/$defs/line"},
         "max_turns": {"type": "integer", "minimum": 1},
-        "effort": {"enum": ["low", "medium", "high", "xhigh", "max"], "description": "--effort of the Obra run; copied into mission-T<n>.md with tier as model"},
+        "effort": {"enum": ["low", "medium", "high", "xhigh", "max"], "description": "--effort of the corporate home run; copied into mission-T<n>.md with tier as model"},
         "advisor": {"type": ["string", "null"], "description": "--advisor model, only on a node that needs one (ticket-1441 logbook 42)"},
         "touches": {"$ref": "#/$defs/ids"},
         "allowed_tools": {"oneOf": [{"$ref": "#/$defs/line"}, {"$ref": "#/$defs/ids"}], "description": "the --allowedTools string, or a list"},

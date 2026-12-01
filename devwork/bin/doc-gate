@@ -1,31 +1,347 @@
-#!/usr/bin/env bash
-# doc-gate — validate a document's frontmatter against the schema its `kind` names.
-# usage: doc-gate <doc.md>
-# The kind -> schema map is read at run time from the `kind` const or enum each _schema/*.schema.json declares.
-# A task-plan must also pass plan-graph. Exit 0 valid, 1 invalid or unknown kind, 2 usage.
-set -u
-S=/Users/you/.devwork/_schema
-PG=/Users/you/work/umbrella/.devwork/bin/plan-graph
-U="usage: doc-gate <doc.md>   frontmatter vs the schema of its kind; task-plan also runs plan-graph"
-[ $# -eq 1 ] || { echo "$U" >&2; exit 2; }
-case $1 in -h|--help) echo "$U"; exit 0 ;; esac
-doc=$1
-[ -f "$doc" ] || { echo "doc-gate: no such file: $doc" >&2; exit 2; }
+#!/opt/homebrew/bin/python3
+"""doc-gate: validate a document's frontmatter against the schema its `kind` names.
 
-t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
-yq --front-matter=extract -o json . "$doc" > "$t/fm.json" 2>/dev/null || { echo "doc-gate: no readable frontmatter in $doc"; exit 1; }
-kind=$(jq -r '.kind // empty' "$t/fm.json" 2>/dev/null)
-[ -n "$kind" ] || { echo "doc-gate: $doc has no kind"; exit 1; }
+usage: doc-gate <doc.md>. The schema folder beside this script wins (../_schema, else ../schema), then the hub.
+A task-plan must also pass plan-graph, a continuity document the body rules, a .md document the lang-check beside
+this script. Exit 0 valid, 1 invalid, unknown kind or Spanish, 2 usage."""
+import glob
+import json
+import locale
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
 
-schema=""
-for f in "$S"/*.schema.json; do
-  jq -e --arg k "$kind" '.properties.kind | ((.const // null) == $k) or ((.enum // []) | index($k) != null)' "$f" >/dev/null 2>&1 \
-    && { schema=$f; break; }
-done
-[ -n "$schema" ] || { echo "doc-gate: unknown kind '$kind' in $doc (no schema in $S declares it)"; exit 1; }
+S = "/Users/you/.devwork/_schema"
+SD = os.path.dirname(os.path.realpath(sys.argv[0]))
+LC = SD + "/lang-check"
+SS = SD + "/../_schema" if os.path.isdir(SD + "/../_schema") else SD + "/../schema"
+PG = "/Users/you/work/umbrella/.devwork/bin/plan-graph"
+U = "usage: doc-gate <doc.md>   frontmatter vs the schema of its kind; task-plan also runs plan-graph"
+ENC = ("utf-8", "surrogateescape")
 
-check-jsonschema --schemafile "$schema" "$t/fm.json" || { echo "doc-gate: $doc fails $(basename "$schema") (kind $kind)"; exit 1; }
-if [ "$kind" = task-plan ]; then
-  "$PG" "$doc" || { echo "doc-gate: $doc fails plan-graph"; exit 1; }
-fi
-echo "doc-gate: $doc OK (kind $kind, $(basename "$schema"))"
+
+def out(text, stream=None):
+    s = stream or sys.stdout.buffer
+    s.write((text.encode(*ENC) if isinstance(text, str) else text) + b"\n")
+    s.flush()
+
+
+def fail(text, code=1, stream=None):
+    out(text, stream)
+    sys.exit(code)
+
+
+def run(argv, **kw):
+    """The exit status bash would see; a missing program is 127, with bash's message on stderr unless quiet."""
+    quiet, line = kw.pop("quiet", False), kw.pop("line", 0)
+    try:
+        rc = subprocess.run(argv, **kw).returncode
+    except OSError:
+        if not quiet:
+            out(f"{sys.argv[0]}: line {line}: {argv[0]}: command not found", sys.stderr.buffer)
+        return 127
+    return 128 - rc if rc < 0 else rc
+
+
+class Num(str):
+    pass
+
+
+def num(lit):
+    """A JSON number as jq 1.8 prints it: the literal through decNumber's to-scientific-string."""
+    m = re.fullmatch(r"(-?)(\d+)(?:\.(\d+))?(?:[eE]([-+]?\d+))?", lit)
+    if not m:
+        return lit
+    sign, ip, fp, e = m.group(1), m.group(2), m.group(3) or "", int(m.group(4) or 0)
+    coef = (ip + fp).lstrip("0") or "0"
+    exp = e - len(fp)
+    adj = exp + len(coef) - 1
+    if exp <= 0 and adj >= -6:
+        if exp == 0:
+            body = coef
+        elif len(coef) > -exp:
+            body = coef[:exp] + "." + coef[exp:]
+        else:
+            body = "0." + "0" * (-exp - len(coef)) + coef
+    else:
+        body = coef[0] + ("." + coef[1:] if len(coef) > 1 else "") + "E" + ("+" if adj >= 0 else "-") + str(abs(adj))
+    return sign + body
+
+
+JQ_ESC = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}
+
+
+def dump(v, pad=""):
+    """jq's default pretty print, two-space indent."""
+    if isinstance(v, Num):
+        return num(v)
+    if isinstance(v, str):
+        return '"' + "".join(JQ_ESC.get(c) or (f"\\u{ord(c):04x}" if ord(c) < 32 or ord(c) == 127 else c) for c in v) + '"'
+    if v is None or isinstance(v, bool):
+        return json.dumps(v)
+    inner = pad + "  "
+    if isinstance(v, list):
+        return "[\n" + ",\n".join(inner + dump(x, inner) for x in v) + "\n" + pad + "]" if v else "[]"
+    return "{\n" + ",\n".join(f"{inner}{dump(k)}: {dump(x, inner)}" for k, x in v.items()) + "\n" + pad + "}" if v else "{}"
+
+
+def jq_kind(path):
+    """`jq -r '.kind // empty'` captured by $(...): trailing newlines stripped, NUL bytes dropped."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            top = json.load(f, parse_int=Num, parse_float=Num)
+    except (OSError, ValueError):
+        return ""
+    k = top.get("kind") if isinstance(top, dict) else None
+    if k is None or k is False:
+        return ""
+    s = (k if not isinstance(k, Num) and isinstance(k, str) else dump(k)).rstrip("\n")
+    if "\0" in s:
+        out(f"{sys.argv[0]}: line 26: warning: command substitution: ignored null byte in input", sys.stderr.buffer)
+    return s.replace("\0", "")
+
+
+class JqError(Exception):
+    pass
+
+
+def field(v, key):
+    if v is None:
+        return None
+    if isinstance(v, dict):
+        return v.get(key)
+    raise JqError
+
+
+def declares(path, k):
+    """jq -e '.properties.kind | ((.const // null) == $k) or ((.enum // []) | index($k) != null)'."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            p = field(field(json.load(f), "properties"), "kind")
+        c = field(p, "const")
+        if isinstance(c, str) and c == k:
+            return True
+        e = field(p, "enum")
+        e = [] if e is None or e is False else e
+        if isinstance(e, list):
+            return any(isinstance(x, str) and x == k for x in e)
+        if isinstance(e, str):
+            return k in e
+        if isinstance(e, dict):
+            v = e.get(k)
+            if v is None or isinstance(v, list):
+                return bool(v) and v[0] is not None
+        raise JqError
+    except (OSError, ValueError, JqError):
+        return False
+
+
+AWK_ESC = {ord("n"): 10, ord("t"): 9, ord("b"): 8, ord("f"): 12, ord("r"): 13, ord("v"): 11, ord("a"): 7}
+
+
+def awk_str(b):
+    """The escape processing awk applies to a -v value or a name=value operand; None on a raw newline."""
+    r, i = bytearray(), 0
+    while i < len(b):
+        c = b[i]
+        i += 1
+        if c == 10:
+            return None
+        if c != 92:
+            r.append(c)
+            continue
+        if i == len(b):
+            r.append(92)
+            break
+        c = b[i]
+        i += 1
+        if 48 <= c <= 57:
+            n = c - 48
+            for _ in range(2):
+                if i < len(b) and 48 <= b[i] <= 57:
+                    n, i = 8 * n + b[i] - 48, i + 1
+            if not n & 255:
+                break
+            r.append(n & 255)
+        else:
+            r.append(AWK_ESC.get(c, c))
+    return bytes(r)
+
+
+def awk_v(raw, shown):
+    """awk -v d=raw; awk exits 2 with a syntax error when the value holds a newline."""
+    d = awk_str(raw)
+    if d is None:
+        out(b"awk: newline in string " + shown[:20] + b"... at source line 1", sys.stderr.buffer)
+    return d
+
+
+def awk_true(b):
+    s = b.decode(*ENC)
+    if re.fullmatch(r"[ \t\n]*[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?[ \t\n]*", s):
+        return float(s) != 0
+    return s != ""
+
+
+FM = re.compile(rb"---[ \t]*")
+FENCE = re.compile(rb"[ \t]*(```|~~~)")
+BLANK = re.compile(rb"[ \t]*")
+INDENT = re.compile(rb"(    |\t)")
+QUOTE = re.compile(rb" ? ? ?>")
+BULLET = re.compile(rb"[ \t]*([-*+]|[0-9]+\.)[ \t]")
+MARKED = re.compile(rb"[ \t]*([-*+]|[0-9]+\.)[ \t]+\[[VIX]\]")
+
+
+def lines(data):
+    parts = data.split(b"\n")
+    return parts[:-1] if parts[-1] == b"" else parts
+
+
+def body_marks(doc):
+    """The awk pass over a continuity document: '<d>\\tmark\\t<NR>' for each bullet with no [V], [I] or [X]."""
+    raw = os.fsencode(doc)
+    d = awk_v(raw, raw)
+    if d is None:
+        return []
+    st = {"fm": False, "fence": False, "blank": False, "icode": False, "inlist": False}
+    # awk takes a name=value operand as an assignment, not a file, and then reads stdin
+    if re.match(rb"[A-Za-z_][A-Za-z0-9_]*=", raw):
+        name, _, val = raw.partition(b"=")
+        val = awk_str(val)
+        if val is None:
+            out(b"awk: newline in string " + raw[:20] + b"... at source line 1", sys.stderr.buffer)
+            return []
+        if name == b"d":
+            d = val
+        elif name.decode() in st:
+            st[name.decode()] = awk_true(val)
+        data = sys.stdin.buffer.read()
+    else:
+        with open(doc, "rb") as f:
+            data = f.read()
+    found = []
+    for nr, ln in enumerate(lines(data), 1):
+        if nr == 1 and FM.fullmatch(ln):
+            st["fm"] = True
+            continue
+        if st["fm"]:
+            if FM.fullmatch(ln):
+                st["fm"] = False
+            continue
+        if st["fence"]:
+            if FENCE.match(ln):
+                st["fence"] = False
+            continue
+        if FENCE.match(ln):
+            st["fence"] = True
+            continue
+        if BLANK.fullmatch(ln):
+            st["blank"] = True
+            continue
+        if st["icode"]:
+            if INDENT.match(ln):
+                continue
+            st["icode"] = False
+        if st["blank"] and not st["inlist"] and INDENT.match(ln):
+            st["icode"] = True
+            continue
+        st["blank"] = False
+        if QUOTE.match(ln):
+            st["inlist"] = False
+            continue
+        if BULLET.match(ln):
+            st["inlist"] = True
+            if not MARKED.match(ln):
+                found.append(d + b"\tmark\t" + str(nr).encode())
+            continue
+        if ln and ln[:1] not in b" \t":
+            st["inlist"] = False
+    return found
+
+
+def lang_findings(text, doc):
+    """awk -F'\\t' -v d=doc '$1 == d && $2 ~ /^[a-z]+$/ && $3 ~ /^[0-9]+$/ && NF >= 4' over the lang-check output."""
+    raw = os.fsencode(doc)
+    d = awk_v(raw, raw)
+    if d is None:
+        return []
+    hits = []
+    for ln in lines(text + b"\n"):
+        f = ln.split(b"\t") if ln else []
+        if len(f) >= 4 and f[0] == d and re.fullmatch(rb"[a-z]+", f[1]) and re.fullmatch(rb"[0-9]+", f[2]):
+            hits.append(ln)
+    return hits
+
+
+def gate(doc, t):
+    fm = f"{t}/fm.json"
+    with open(fm, "wb") as f:
+        rc = run(["yq", "--front-matter=extract", "-o", "json", ".", doc], stdout=f, stderr=subprocess.DEVNULL, quiet=True)
+    if rc != 0:
+        fail(f"doc-gate: no readable frontmatter in {doc}")
+    kind = jq_kind(fm)
+    if not kind:
+        fail(f"doc-gate: {doc} has no kind")
+    try:
+        locale.setlocale(locale.LC_COLLATE, "")
+    except locale.Error:
+        pass
+    # bash sorts a glob by the locale's collation, not by code point
+    by = lambda pat: sorted(glob.glob(pat), key=locale.strxfrm)
+    schema = next((f for f in by(SS + "/*.schema.json") + by(S + "/*.schema.json") if os.path.isfile(f) and declares(f, kind)), "")
+    if not schema:
+        fail(f"doc-gate: unknown kind '{kind}' in {doc} (no schema in {S} declares it)")
+    if run(["check-jsonschema", "--schemafile", schema, fm], line=37) != 0:
+        fail(f"doc-gate: {doc} fails {os.path.basename(schema)} (kind {kind})")
+    if kind == "task-plan" and run([PG, doc], line=39) != 0:
+        fail(f"doc-gate: {doc} fails plan-graph")
+    if kind == "continuity":
+        bad = body_marks(doc)
+        with open(doc, "rb") as f:
+            n = f.read().count(b"\n")
+        if n > 200:
+            bad.append(os.fsencode(doc) + b"\tlength\t" + str(n).encode())
+        if bad:
+            text = b"\n".join(bad)
+            out(text)
+            fail(f"doc-gate: {doc} fails the continuity body rules ({text.count(b'\n') + 1} findings: a bullet with no [V], [I] or [X], or more than 200 lines)")
+    if doc.endswith(".md"):
+        if not os.path.isfile(LC):
+            fail(f"== doc-gate: lang-check did not run (no checker at {LC}); changed: nothing ==")
+        try:
+            r = subprocess.run(["python3", LC, doc], stdout=subprocess.PIPE)
+            rc, text = (128 - r.returncode if r.returncode < 0 else r.returncode), r.stdout.rstrip(b"\n")
+        except OSError:
+            out(f"{sys.argv[0]}: line 65: python3: command not found", sys.stderr.buffer)
+            rc, text = 127, b""
+        if b"\0" in text:
+            out(f"{sys.argv[0]}: line 65: warning: command substitution: ignored null byte in input", sys.stderr.buffer)
+        found = lang_findings(text.replace(b"\0", b""), doc)
+        if rc == 1 and found:
+            out(b"\n".join(found))
+            fail(f"doc-gate: {doc} holds Spanish ({len(found)} findings)")
+        if rc != 0:
+            fail(f"== doc-gate: lang-check did not run ({LC} exits {rc}{' with no finding line' if rc == 1 else ''}); changed: nothing ==")
+    out(f"doc-gate: {doc} OK (kind {kind}, {os.path.basename(schema)})")
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) != 1:
+        fail(U, 2, sys.stderr.buffer)
+    if args[0] in ("-h", "--help"):
+        out(U)
+        sys.exit(0)
+    if not os.path.isfile(args[0]):
+        fail(f"doc-gate: no such file: {args[0]}", 2, sys.stderr.buffer)
+    t = tempfile.mkdtemp(prefix="tmp.")
+    try:
+        gate(args[0], t)
+    finally:
+        shutil.rmtree(t, ignore_errors=True)
+
+
+main()

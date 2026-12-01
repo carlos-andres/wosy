@@ -4,6 +4,45 @@ All notable changes to the WOSY system. Reverse-chronological. One line per chan
 
 The deep changelog (binary shas, gate status, test counts) lives in `docs/WOSY.md` §13.
 
+## 3.1.0 — 2026-12-01
+
+The shell hooks and hub tools are now Python ports, the hub tools carry English names, and the guards close holes that a wrapper, a line continuation or a loose name match left open. Two recording hooks, the read budget and the test-run record, are no longer shipped.
+
+**Upgrade note.** A copy does not remove the replaced files. Before you copy 3.1.0, remove `dispatch-bash.sh`, `validate-bash.sh`, `skill-consistency.sh`, `catalogue-loader.sh`, `budget-record.py` and `qa-record.py` from `~/.claude/hooks/`, and `audit-wiring.sh`, `check-toolchain.sh`, `protocolo`, `encuadre`, `grafo` and `encargo-check` from `~/.devwork/bin/` (step 3 of `INSTALL.md` has the command). Then merge `claude/settings.example.json` again: it wires 11 hook scripts over 8 events. In the frontmatter of a task `context.md`, the field `para` is now `purpose`.
+
+### Added
+- `claude/hooks/dispatch-bash.py`, `validate-bash.py`, `skill-consistency.py` and `catalogue-loader.py`: Python ports of the shell hooks of the same names. `dispatch-bash.py` keeps the stage list, the verdicts and the messages of the shell hook.
+- `devwork/bin/audit-wiring.py` and `check-toolchain.py`: Python ports of the shell tools of the same names.
+- `devwork/bin/task-protocol`, `task-frame`, `graph-page` and `assignment-check`: the English names of `protocolo`, `encuadre`, `grafo` and `encargo-check`. The old names ship as relative alias links to the new files.
+- `devwork/bin/lang-check`: exits 1 when a markdown document holds Spanish. `doc-gate` and `task-lint` run it.
+- `devwork/_schema/contracts/`: the contracts of a task `context.md`, `spec.md`, `plan.md` and handoff.
+
+### Changed
+- `claude/settings.example.json` wires 11 hook scripts over 8 events: the `.py` ports replace the `.sh` hooks, and PostToolUseFailure is no longer wired.
+- `claude/hooks/dispatch-bash.stages` names `validate-bash.py`.
+- `claude/hooks/orchestrator.py` keeps two rules: P90 (every session) and the warn row P84 (a task session past its context cut). The other deny and warn rows are removed.
+- `claude/hooks/secret_guard.py`: a named agent dispatched with a model off its classifier row is denied, and an agent with no row must name its model. A task ledger write may now sit in a pipe or a chain: its event text is exempt, and every other part of the command keeps the full check.
+- `devwork/bin/ctx` and `doc-gate` are Python ports under the same names. `doc-gate` also checks the body of a continuity document and runs `lang-check` on a markdown document.
+- `devwork/bin/gen-status.py` reads `state`, `where_we_are`, `next_step` and `waiting_on` from the `gate.json` beside `context.md` first.
+- `devwork/_schema/task-doc.schema.json`: `para` is now `purpose`, in English; `state` and `where_we_are` are no longer required. Most schemas, scaffolds, skills and tools now name the new tool names.
+
+### Fixed
+- `validate-bash.py`: a push followed by `;` or inside a subshell is refused; a backslash line continuation no longer hides a push or an ssh write; a quoted script path, `sudo`, `env` with an assignment and a shell with `-c` no longer skip the check of a script that pushes; the local database profile exempts only the call that carries it, not every line of the command.
+- `secret_guard.py`: the ledger exemption matches only the bare tool name or its hub path, so a fake tool of the same name built earlier in the chain is judged in full.
+- `gate.py`: a database client is recognized behind `rtk`, `env`, `timeout`, `sudo` or `ssh`, and by its path. `git rm`, `rsync --delete` and `trash` count as deletes. A delete nested deeper than three shell levels asks the owner instead of passing.
+- `catalogue-loader.py`: a relative event `cwd` no longer makes the walk-up loop run without end, and the first non-empty `hub:` line of `wosy.yml` wins.
+- `skill-consistency.py`: the truncation loop ends when the first line and the notice pass the cap; `disable-model-invocation: false` no longer marks a skill model-blind; a `skillOverrides` key matches by its whole name.
+- `assignment-check`: a plan whose tasks cannot be read fails the criteria instead of passing them; it reads the first graph block, as `plan-graph` does; a `~/` path counts as a home path.
+- `audit-wiring.py`: a hook counts as wired only by its whole name, and a quoted command path to a missing file is reported.
+
+### Removed
+- `claude/hooks/budget-record.py` and rule P91 of `orchestrator.py`: the inline read budget.
+- `claude/hooks/qa-record.py`: it recorded a test run in the task ledger.
+- `claude/hooks/dispatch-bash.sh`, `validate-bash.sh`, `skill-consistency.sh`, `catalogue-loader.sh`, `devwork/bin/audit-wiring.sh` and `check-toolchain.sh`: replaced by their Python ports.
+
+### Known
+- `brain/` did not change.
+
 ## 3.0.1 — 2026-11-20
 
 A one-shot `claude -p` call sends every configured MCP tool schema inline, which can cost hundreds of thousands of uncached tokens per call. This release guards that call and bounds what the main session reads inline between two dispatches.

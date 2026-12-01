@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """round-record.py: the PostToolUse hook that records an AskUserQuestion round of a task-bound session (harness v2 R03; A4).
 
-For an AskUserQuestion of a session bound to a task, it calls `protocolo --round <task> --asked '<json>'` once, which adds
+For an AskUserQuestion of a session bound to a task, it calls `task-protocol --round <task> --asked '<json>'` once, which adds
 one to rounds in gate.json and records the round: a question whose text equals a registered one takes its answer, any
 other is added as the owner's. The questions come from tool_input.questions. The answers come from tool_response when it is a
 dict whose answers is a non-empty dict keyed by question text, else from the transcript through gate.py's last_answer,
 else they are null and the round still counts. A list answer (multiSelect) is joined with ", ". An approval round (one
 question, header Publish, Phase or QA, offering its pair's label; gate.py's approval_round) is neither counted nor recorded.
-When the round cannot be written (protocolo exits non-zero or times out, tool_input.questions is no list of questions, or
+When the round cannot be written (task-protocol exits non-zero or times out, tool_input.questions is no list of questions, or
 anything else raises) it writes gate.json.round-failed beside gate.json and prints one warning line on stderr; gate.py
-denies AskUserQuestion while the mark exists, and the next good `protocolo --round` removes it. It never blocks: every
+denies AskUserQuestion while the mark exists, and the next good `task-protocol --round` removes it. It never blocks: every
 path exits 0. An unbound session, or one whose binding is broken, is left alone. The binding lookup is gate.py's,
-imported from this folder. $ROUND_PROTOCOLO names the protocolo it calls.
+imported from this folder. $ROUND_TASK_PROTOCOL names the task-protocol it calls.
 """
 import json, os, subprocess, sys, time
 
@@ -33,7 +33,8 @@ def fail(gate, task, why):
         done = f"could not write {mark} ({type(e).__name__})"
     why = " ".join(why.split())[-300:]
     print(f"round-record: this AskUserQuestion round was not recorded ({why}); {done}; "
-          f"The owner runs `! {gate.PROTOCOLO} --round {task}`", file=sys.stderr)
+          f"to record it, the session asks the owner one AskUserQuestion with header `Register` that names the task id, "
+          f"and after `Record` runs `{gate.TASK_PROTOCOL} --round {task}` itself", file=sys.stderr)
 
 
 def record(gate, ev, task):
@@ -50,14 +51,14 @@ def record(gate, ev, task):
         last = gate.last_answer(ev["transcript_path"])
         got = last[1] if last else None
     asked = [{"q": x["question"], "a": answer((got or {}).get(x["question"]))} for x in qs]
-    proto = os.environ.get("ROUND_PROTOCOLO") or gate.PROTOCOLO
+    proto = os.environ.get("ROUND_TASK_PROTOCOL") or gate.TASK_PROTOCOL
     try:
         r = subprocess.run([sys.executable, "-B", proto, "--round", task, "--asked", json.dumps(asked, ensure_ascii=False)],
                            capture_output=True, text=True, timeout=TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as e:
-        return fail(gate, task, f"protocolo --round: {type(e).__name__}")
+        return fail(gate, task, f"task-protocol --round: {type(e).__name__}")
     if r.returncode:
-        fail(gate, task, f"protocolo --round exit {r.returncode}: {(r.stdout + r.stderr).strip()}")
+        fail(gate, task, f"task-protocol --round exit {r.returncode}: {(r.stdout + r.stderr).strip()}")
 
 
 def main():

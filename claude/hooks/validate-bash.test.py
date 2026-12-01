@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Regression test for validate-bash.sh push-wrapper detection.
+"""Regression test for validate-bash.py push-wrapper detection.
 Run: python3 -I ~/.claude/hooks/validate-bash.test.py [hook-path]. Exit 1 on any failure."""
 import json, os, subprocess, sys, tempfile
 
-hook = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "validate-bash.sh")
+hook = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "validate-bash.py")
 P = "git" + " push"  # built at runtime so this file never trips the hook it tests
 d = tempfile.mkdtemp()
 fx = {
@@ -37,7 +37,7 @@ cases = [
 failed = 0
 for want, cmd in cases:
     ev = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": d})
-    got = "block" if subprocess.run(["bash", hook], input=ev, text=True, capture_output=True).returncode == 2 else "allow"
+    got = "block" if subprocess.run([sys.executable, hook], input=ev, text=True, capture_output=True).returncode == 2 else "allow"
     if got != want:
         failed += 1
         print(f"FAIL want={want} got={got}: {cmd}")

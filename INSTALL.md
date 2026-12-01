@@ -1,8 +1,8 @@
-# Installing wosy 3.0.0
+# Installing wosy 3.1.0
 
 macOS or Linux. The files are copied, not linked; there is no installer script.
 
-Coming from 2.1.0: do not copy 3.0.0 over it. Read the upgrade note of `CHANGELOG.md` first, then follow every step below.
+Coming from 2.1.0: do not copy 3.1.0 over it. Read the upgrade notes of `CHANGELOG.md` first, then follow every step below.
 
 ## 1. Prerequisites
 
@@ -16,6 +16,17 @@ cp -Rp ~/.claude ~/.claude.bak-$(date +%Y%m%d)
 
 ## 3. Point the files at your machine, then copy them
 
+Coming from an earlier 3.x release, first remove the files that 3.1.0 replaces or no longer ships. A copy adds and overwrites files; it removes none.
+
+```bash
+rm -f ~/.claude/hooks/{dispatch-bash,validate-bash,skill-consistency,catalogue-loader}.sh \
+  ~/.claude/hooks/{budget-record,qa-record}.py \
+  ~/.devwork/bin/{audit-wiring,check-toolchain}.sh \
+  ~/.devwork/bin/{protocolo,encuadre,grafo,encargo-check}
+```
+
+The last four names come back with the copy below, as alias links to `task-protocol`, `task-frame`, `graph-page` and `assignment-check`.
+
 The tools carry absolute paths of the form `/Users/you/...` and call `/opt/homebrew/bin/python3`. Rewrite both in this clone, before copying (`git checkout .` undoes it):
 
 ```bash
@@ -28,11 +39,20 @@ mkdir -p ~/.devwork && cp -Rp devwork/. ~/.devwork/
 
 `claude/CLAUDE.md` replaces your own global file in that copy. Merge the two by hand when you already have one, and keep no Subagent classifier table in it: the classifier is `~/.claude/hooks/classifier.tsv`.
 
-After the rewrite, paths under `$HOME/work/...` name an optional work area that `protocolo`, `encuadre` and `briefing-check` read; set them to your own or leave them unused.
+After the rewrite, paths under `$HOME/work/...` name an optional work area that `task-protocol`, `task-frame` and `briefing-check` read; set them to your own or leave them unused.
 
 ## 4. Wire the hooks
 
-Merge `hooks`, `permissions` and `statusLine` from `claude/settings.example.json` into `~/.claude/settings.json`. Keep your own `env`, `model` and plugins. The example wires 13 hook scripts over 9 events; the task hooks do nothing in a session that is not bound to a task, except rules P90 and P91 of `orchestrator.py`.
+Merge `hooks`, `permissions` and `statusLine` from `claude/settings.example.json` into `~/.claude/settings.json`. Keep your own `env`, `model` and plugins. The example wires 11 hook scripts over 8 events:
+
+- PreToolUse: `dispatch-bash.py` on Bash, `secret_guard.py`, `gate.py` and `orchestrator.py`
+- PostToolUse: `round-record.py` on AskUserQuestion
+- UserPromptSubmit: `secret_guard.py` and `anchor.py`
+- SessionStart: `skill-consistency.py`, and `catalogue-loader.py` on startup and clear
+- SubagentStart: `badge.py`; SubagentStop: `dispatch-record.py`
+- Stop: `orchestrator.py`; SessionEnd: `session-audit.py`
+
+`validate-bash.py` is not wired on its own: `dispatch-bash.py` runs it as a stage of `~/.claude/hooks/dispatch-bash.stages`, with `secret_guard.py` and `gate.py`. The task hooks do nothing in a session that is not bound to a task, except rule P90 of `orchestrator.py`.
 
 ## 5. Build brain
 
@@ -43,15 +63,15 @@ cd brain && go build -o "$HOME/.local/bin/brain" ./cmd/brain
 ## 6. Verify
 
 ```bash
-bash -n ~/.claude/hooks/*.sh && echo hooks-parse-ok
+for f in ~/.claude/hooks/*.py; do python3 -B -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$f" || echo "parse error: $f"; done
 python3 ~/.claude/hooks/secret_guard.py self-test          # passed N   failed 0
 python3 -I ~/.claude/hooks/validate-bash.test.py           # exit 0
-~/.devwork/bin/protocolo --selftest
+~/.devwork/bin/task-protocol --selftest
 ~/.devwork/bin/ctx --selftest
 brain version
 ```
 
-In a new Claude Code session, run a harmless `git push --dry-run`: `validate-bash.sh` must refuse it. Dispatch a `general-purpose` subagent without `model: opus`: `secret_guard.py` must deny it.
+The first line prints nothing when every hook parses. In a new Claude Code session, run a harmless `git push --dry-run`: `validate-bash.py` must refuse it. Dispatch a `general-purpose` subagent without `model: opus`: `secret_guard.py` must deny it.
 
 ## Customize
 

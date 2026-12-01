@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""lang-check: exit 1 when a markdown document holds Spanish. Read-only, stdlib only.
+
+usage: lang-check <file> [<file>...] | lang-check --selftest
+One finding per line: path<TAB>class<TAB>line<TAB>detail, class in key, value, heading, body, quote.
+The line is the line of the Spanish text; the detail is a key name or counts, never document text. Exit 0 clean, 1 a finding, 2 usage or read error.
+Skipped: fenced and indented code blocks, code spans (one wrapped inside its paragraph too) and block-quote lines (a marked quote may hold Spanish).
+"""
+import re
+import sys
+import unicodedata
+
+ES = set("""el la los las del que y en un una por para con se su al lo como más pero sus le ya este sí porque
+esta entre cuando muy sin sobre también hasta hay donde quien desde todo nos durante todos les ni contra otros
+ese eso ante ellos esto antes algunos qué unos yo otro otras otra él tanto esa estos mucho nada muchos cual poco
+ella estar estas algunas algo nosotros es está están fue ser tiene cada solo sólo aquí ahora hacer queda falta
+pendiente cómo dónde cuándo según tras aún así debe puede hace sido qué quedamos trata""".split())
+EN = set("""the of and to in is that it for with as on was be by this are from at or an not which have has but its
+if then when does do each one all after before only what why how where who we you they their there here into than
+must should can will would""".split())
+ES_KEYS = set("""para tipo estado fecha proyecto regla evidencia tarea objetivo alcance pendiente siguiente paso
+donde cuando hecho notas resumen origen fuente creado actualizado parte prioridad bloqueo riesgo pregunta respuesta
+mision mundo nombre titulo descripcion rama ambiente entorno supersede dueno responsable motivo""".split())
+OLD_HEADINGS = {"de que trata", "por que", "para que", "en que nos quedamos", "que sigue"}
+# Spanish heading nouns that are not English words, accent-free; a one-word heading carries no function word.
+HEAD_NOUNS = set("""objetivo objetivos contexto resumen alcance pendiente pendientes notas riesgos pasos estado
+decisiones preguntas respuestas antecedentes problema solucion pruebas resultados conclusiones hallazgos
+siguiente tareas evidencia cambios causa propuesta requisitos supuestos entregables cronologia bitacora""".split())
+# Function words spelled like English words (TODO, Solo, Y axis): one alone does not make a heading Spanish. "la" and
+# "sin" stay Spanish: on the pre-migration corpus they alone mark Spanish headings.
+EN_SPELLED = set("todo solo hay ante con lo y yo ya nada poco".split())
+ACC = re.compile(r"[ñáéíóú¿¡]", re.I)
+WORD = re.compile(r"[a-záéíóúñü]+", re.I)
+FENCE = re.compile(r"^\s*(```|~~~)")
+HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$")
+LIST = re.compile(r"^ {0,3}([-*+]|\d{1,9}[.)])(\s|$)")
+KEY = re.compile(r"^([A-Za-z_][\w-]*):\s*(.*)$")
+CODE = re.compile(r"`[^`]*`")
+# CommonMark ends a paragraph before a list item at any indent, and before and after an ATX heading (up to 3 spaces), a
+# line holding a cell bar, a block quote line, a thematic break or a setext underline. bin/english-migrate SPAN repeats it.
+ITEM = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])(?:\s|$)")
+ALONE = re.compile(r" {0,3}#{1,6}(?:\s|$)|.*\||[ \t]*>| {0,3}(?:=+|-+|(?:[-*_][ \t]*){3,})[ \t]*$")
+LETTER_CELL = re.compile(r"(?<=\|)\s*[A-Za-z]\s*(?=\||$)")
+URL = re.compile(r"\S+://\S+|\]\([^)]*\)")
+# A Spanish quote inside an English sentence or a table cell is a finding, so prose splits at
+# quotes, parentheses, colons, commas and cell bars as well as at sentence ends.
+SEGMENT = re.compile(r"[.!?;|:()\[\]\"“”‘’*,—]+|(?:^|\s)'|'(?:\s|$)")
+
+# Fixed on research/adj5/sample-verdict.tsv: English rows reach a share of 0.02, Spanish rows caught by
+# the body alone start at a share of 0.32.
+MIN_WORDS = 20
+BODY_SHARE = 0.20
+
+
+def score(text):
+    es = en = 0
+    for w in WORD.findall(text.lower()):
+        if w in ES:
+            es += 1
+        elif w in EN:
+            en += 1
+    return es, en
+
+
+def plain(text):
+    return "".join(c for c in unicodedata.normalize("NFD", text.lower()) if unicodedata.category(c) != "Mn")
+
+
+def heading_es(text):
+    words = re.findall(r"[a-z]+", plain(text))
+    if " ".join(words) in OLD_HEADINGS:
+        return True
+    es, en = score(text)
+    if es <= 1 and not any(w in ES and w not in EN_SPELLED for w in WORD.findall(text.lower())):
+        es = 0
+    if en == 0 and HEAD_NOUNS.intersection(words):
+        return True
+    if ACC.search(text) and en == 0:
+        return True
+    return es >= 1 and en == 0 and es * 2 >= max(1, len(WORD.findall(text)) // 2)
+
+
+def value_es(text):
+    es, en = score(text)
+    return es >= 3 and es > en * 1.5
+
+
+def sentence_es(text):
+    es, en = score(text)
+    return en == 0 and (es >= 3 or (es >= 2 and bool(ACC.search(text))))
+
+
+def segments_es(text):
+    return sum(sentence_es(s) for s in SEGMENT.split(text))
+
+
+def key_es(key):
+    return bool(set(re.split(r"[_-]", plain(key))) & ES_KEYS) or bool(ACC.search(key))
+
+
+def split(lines):
+    if lines and lines[0].strip() == "---":
+        for i in range(1, min(len(lines), 400)):
+            if lines[i].strip() in ("---", "..."):
+                return lines[1:i], i + 2
+    return [], 1
+
+
+def front_matter(fm):
+    """Yield (line, key, [(line, text)]) per top-level key; indented and list lines join the value above them."""
+    cur = None
+    for i, ln in enumerate(fm, start=2):
+        m = KEY.match(ln)
+        if m:
+            if cur:
+                yield cur
+            v = m.group(2).strip()
+            cur = [i, m.group(1), [] if v in ("|", ">", "|-", ">-", "") else [(i, v)]]
+        elif cur and ln[:1] in (" ", "\t", "-"):
+            cur[2].append((i, ln.strip().lstrip("- ")))
+    if cur:
+        yield cur
+
+
+def unspan(lines, start):
+    """Blank every code span, keeping the line count. A span may wrap inside its paragraph, never past it:
+    a blank line, a fence, an ITEM or an ALONE line ends the paragraph."""
+    out, para = list(lines), []
+
+    def flush():
+        text = CODE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), "\n".join(out[i] for i in para))
+        for i, t in zip(para, text.split("\n")):
+            out[i] = t
+        para.clear()
+
+    for i in range(start - 1, len(lines)):
+        raw = lines[i]
+        alone = ALONE.match(raw)
+        if not raw.strip() or FENCE.match(raw) or alone or ITEM.match(raw):
+            flush()
+        if raw.strip() and not FENCE.match(raw):
+            para.append(i)
+        if alone:
+            flush()
+    flush()
+    return out
+
+
+def check(text):
+    lines = text.split("\n")
+    fm, start = split(lines)
+    masked = unspan(lines, start)
+    out = []
+    for ln, k, parts in front_matter(fm):
+        if key_es(k):
+            out.append(("key", ln, k))
+        v = " ".join(t for _, t in parts).strip().strip("'\"")
+        hit = [i for i, t in parts if segments_es(t)]
+        if hit or (len(v) > 12 and not v.startswith("/") and value_es(v)):
+            es, en = score(v)
+            spanish = [i for i, t in parts if score(t)[0] > score(t)[1]]
+            out.append(("value", (hit or spanish or [ln])[0], f"key={k} es={es} en={en}"))
+    fences = [ln for ln, raw in enumerate(lines[start - 1:], start=start) if FENCE.match(raw)]
+    # A fence left open at the end of the file is not a code block: its lines are judged as text.
+    unclosed = fences[-1] if len(fences) % 2 else None
+    infence = in_icode = in_list = False
+    prev_blank = True
+    prose = []
+    for ln, raw in enumerate(lines[start - 1:], start=start):
+        if not infence:
+            # CommonMark indented code: 4+ columns after a blank line or the body start, outside a list item;
+            # an indented line right under a paragraph line is paragraph text.
+            blank = not raw.strip()
+            exp = raw.expandtabs(4)
+            ind = len(exp) - len(exp.lstrip())
+            if not blank:
+                if ind >= 4 and (in_icode or (prev_blank and not in_list)):
+                    in_icode = True
+                else:
+                    in_icode = False
+                    if LIST.match(raw):
+                        in_list = True
+                    elif ind == 0:
+                        in_list = False
+            prev_blank = blank
+            if in_icode:
+                continue
+        if FENCE.match(raw):
+            if ln != unclosed:
+                infence = not infence
+            continue
+        if infence or raw.lstrip().startswith(">"):
+            continue
+        body = URL.sub(" ", masked[ln - 1])
+        if body.lstrip().startswith("|"):
+            body = LETTER_CELL.sub(" ", body)
+        m = HEADING.match(body)
+        if m:
+            if m.group(1) and heading_es(m.group(1)):
+                hes, hen = score(m.group(1))
+                out.append(("heading", ln, f"es={hes} en={hen}"))
+            continue
+        prose.append((ln, *score(body), segments_es(body)))
+    es, en = sum(p[1] for p in prose), sum(p[2] for p in prose)
+    # Below MIN_WORDS the share is not judged, but each Spanish sentence still is.
+    share = es / (es + en) if es + en >= MIN_WORDS else 0.0
+    for ln, a, b, segs in prose:
+        if share > BODY_SHARE and (segs or a > b):
+            out.append(("body", ln, f"es={a} en={b} share={share:.2f}"))
+        elif share <= BODY_SHARE and segs:
+            out.append(("quote", ln, f"segments={segs} es={a} en={b}"))
+    return sorted(out, key=lambda f: f[1])
+
+
+EN_PARA = "The worker reads the feed and it writes the rows to the table, then it checks each one. " * 4
+CASES = [
+    ("---\npurpose: Ship the fix.\n---\n# Context\nThe fix is in the worker and it runs when the feed is new.\n", 0, None),
+    ("---\npara: Ship the fix.\n---\n# Context\n", 1, "key"),
+    ("---\ntipo: task-doc\n---\n", 1, "key"),
+    ("---\nsesion_fecha: 2026-11-01\n---\n", 1, "key"),
+    ("---\npurpose: Saber si el importador pierde las unidades que no tienen foto\n---\n", 1, "value"),
+    ("# De qué trata\n", 1, "heading"),
+    ("## Que sigue\n", 1, "heading"),
+    ("## En qué nos quedamos\n", 1, "heading"),
+    ("## What is next\n", 0, None),
+    ("```\n# Por qué\n```\n", 0, None),
+    ("> no quiero que se pierda ninguna unidad, aunque no tenga foto. Es lo que pide el cliente.\n", 0, None),
+    ("Use `para` and `tipo` in code spans only.\n", 0, None),
+    ("El importador no guarda las unidades que no tienen foto. " * 8 + "\n", 1, "body"),
+    ("The worker reads the feed and it writes the rows to the table, then it checks each one. " * 4
+     + "\nHe said: que no se pierda ninguna de las unidades. Y que el reporte sea para el lunes.\n", 1, "quote"),
+    ("The worker reads the feed and it writes the rows to the table, then it checks each one. " * 4
+     + "\nHe wrote hola in the test output.\n", 0, None),
+    ("Es para el lunes.\n", 1, "quote"),
+    ("See the logs.\n", 0, None),
+    ("The worker reads the feed and it writes the rows to the table, then it checks each one. " * 4
+     + "\nThe owner asked ('no quiero que se pierda ninguna de las unidades') and the fix is in.\n", 1, "quote"),
+    ("The worker reads the feed and it writes the rows to the table, then it checks each one. " * 4
+     + "\n> no quiero que se pierda ninguna de las unidades\n", 0, None),
+    ("The worker reads the feed and it writes the rows to the table, then it checks each one. " * 4
+     + "\nRename `que_sigue_para_el_lunes` and `de_que_trata_esto_y_lo_otro` to the English names.\n", 0, None),
+    ("The worker reads the feed and it writes the rows to the table, then it checks each one. " * 4
+     + "\n| 2026-06-24 | Vetoed: *\"no vamos a hacer nada de codigo ni normalizar\"* |\n", 1, "quote"),
+    ("---\ndescription: 'The owner wrote \"no quiero que se pierda ninguna de las unidades\" in the ticket.'\n---\n",
+     1, "value"),
+    ("# Contexto\nEl importador no guarda las unidades que no tienen foto.\n", 1, "quote"),
+    ("# Context\nThe importer does not keep the units that have no photo.\n", 0, None),
+    ("# Objetivo\nThe worker reads the feed and it writes the rows to the table, then it checks each one.\n", 1, "heading"),
+    ("## Solución propuesta\n", 1, "heading"),
+    ("# Goal\nThe worker reads the feed and it writes the rows to the table, then it checks each one.\n", 0, None),
+    ("## Plan\n## Error budget\n## Final control\n", 0, None),
+    ("```\n" + "El importador no guarda las unidades que no tienen foto. " * 8 + "\n", 1, "body"),
+    ("```\n" + "The worker reads the feed and it writes the rows to the table, then it checks each one. " * 4 + "\n",
+     0, None),
+    ("```\nEl importador no guarda las unidades que no tienen foto.\n```\n" + "The worker reads the feed. " * 6 + "\n",
+     0, None),
+    (EN_PARA + "\n\n    ey claude, que paso con este merchant en el feed\n      -> Claude lee el output y concluye\n", 0, None),
+    (EN_PARA + "\n\n\tey claude, que paso con este merchant en el feed\n", 0, None),
+    (EN_PARA + "\n    El importador no guarda las unidades que no tienen foto.\n", 1, "quote"),
+    (EN_PARA + "\n\n- The worker reads the feed.\n\n    El importador no guarda las unidades que no tienen foto.\n",
+     1, "quote"),
+    # Known gap: CommonMark makes a body indented from its first line a code block, so it passes.
+    ("---\npurpose: Ship the fix.\n---\n    El importador no guarda las unidades que no tienen foto.\n", 0, None),
+]
+
+
+def selftest():
+    passed = failed = 0
+    for i, (text, want, cls) in enumerate(CASES, start=1):
+        got = check(text)
+        ok = (1 if got else 0) == want and (cls is None or any(f[0] == cls for f in got))
+        passed += ok
+        failed += not ok
+        if not ok:
+            print(f"case {i}: want exit {want} class {cls}, got {[f[0] for f in got]}")
+    print(f"{passed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+def main(argv):
+    if argv == ["--selftest"]:
+        return selftest()
+    if not argv or any(a.startswith("-") for a in argv):
+        print("usage: lang-check <file> [<file>...] | lang-check --selftest", file=sys.stderr)
+        return 2
+    rc = 0
+    for path in argv:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError as e:
+            print(f"{path}\terror\t0\t{type(e).__name__}", file=sys.stderr)
+            rc = 2
+            continue
+        for cls, ln, detail in check(text):
+            print(f"{path}\t{cls}\t{ln}\t{detail}")
+            rc = rc or 1
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

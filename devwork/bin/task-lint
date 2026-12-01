@@ -3,17 +3,21 @@
 
 Exit 0 with one `ok` line when the top level holds only the fixed names; exit 1 with one line per offending name; exit 2
 when the argument is not a folder. Required: context.md, gate.json, logbook.jsonl. Optional: spec.md or prd.md (never
-both), plan.md, the generated next-session-prompt.md, logbook.seal (protocolo --seal writes it beside the ledger),
-the other names protocolo writes there (tasks.md and status.md on --close, continuity-draft.md on --wrap,
+both), plan.md, the generated next-session-prompt.md, logbook.seal (task-protocol --seal writes it beside the ledger),
+the other names task-protocol writes there (tasks.md and status.md on --close, continuity-draft.md on --wrap,
 probe-<UTC>.md on --probe), .DS_Store (Finder writes it), and the folders research, sql, proofs, bin, backup and archive.
+Exit 1 also when context.md, spec.md, plan.md or next-session-prompt.md fails the lang-check beside this script: its
+finding lines, then one line for the name. A missing checker refuses. The ledger is not checked.
 """
-import os, re, sys
+import os, re, subprocess, sys
 
 REQUIRED = ("context.md", "gate.json", "logbook.jsonl")
 FILES = REQUIRED + ("spec.md", "prd.md", "plan.md", "next-session-prompt.md", "logbook.seal", ".DS_Store",
                     "tasks.md", "status.md", "continuity-draft.md")
 PROBE = re.compile(r"probe-[0-9]{8}T[0-9]{6}Z\.md")
 DIRS = ("research", "sql", "proofs", "bin", "backup", "archive")
+DOCS = ("context.md", "spec.md", "plan.md", "next-session-prompt.md")
+LANG = os.path.join(os.path.dirname(os.path.realpath(__file__)), "lang-check")
 
 
 def main(argv):
@@ -31,6 +35,15 @@ def main(argv):
             bad.append(f"{n}{'/' if os.path.isdir(p) else ''}: outside the fixed task layout")
     if "spec.md" in names and "prd.md" in names:
         bad.append("prd.md: spec.md is also present; the layout holds one of them")
+    for n in (n for n in DOCS if os.path.isfile(os.path.join(t, n))):
+        p = os.path.join(t, n)
+        r = subprocess.run([sys.executable, LANG, p], capture_output=True, text=True) if os.path.isfile(LANG) else None
+        found = [l for l in (r.stdout if r else "").splitlines() if re.fullmatch(re.escape(p) + r"\t[a-z]+\t\d+\t.*", l)]
+        if r and r.returncode == 1 and found:
+            bad += found + [f"{n}: holds Spanish ({len(found)} findings)"]
+        elif not r or r.returncode:
+            why = f"no checker at {LANG}" if not r else f"{LANG} exits {r.returncode}" + " with no finding line" * (r.returncode == 1)
+            bad.append(f"== task-lint: lang-check did not run on {n} ({why}); changed: nothing ==")
     print("\n".join(bad) or "ok")
     return 1 if bad else 0
 

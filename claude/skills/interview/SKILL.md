@@ -1,6 +1,6 @@
 ---
 name: interview
-description: Run the opening of a task, from the owner's own account to a falsifiable context.md (task-doc, frozen by the owner's protocolo --validate-context), and in heavy mode to a gated spec.md and plan.md graph. Use when a task starts or resumes; when the owner asks for an interview, a triage, the requirements, or "before planning"; or before any task where being wrong about an assumption would stay invisible. Recon dispatches by the Subagent classifier. Never writes application code.
+description: Run the opening of a task, from the owner's own account to a falsifiable context.md (task-doc, frozen by task-protocol --validate-context after the owner answers Move), and in heavy mode to a gated spec.md and plan.md graph. Use when a task starts or resumes; when the owner asks for an interview, a triage, the requirements, or "before planning"; or before any task where being wrong about an assumption would stay invisible. Recon dispatches by the Subagent classifier. Never writes application code.
 ---
 
 # The interview
@@ -29,7 +29,7 @@ may carry typos, and a name he uses may not be the name in the code.
 
 Silent recon first. Never re-derive closed work.
 
-- `/Users/you/.devwork/bin/encuadre resolve <term>` for the task id, ticket or world.
+- `/Users/you/.devwork/bin/task-frame resolve <term>` for the task id, ticket or world.
 - `ls -t .devwork/tasks/ | head`, then the `context.md` (or `status.md`) and `logbook.jsonl`
   of anything adjacent. A task's `CLAUDE.md`, when present, is read first.
 - The ticket in the project's tracker, `brain pallet <world>`, `.devwork/projects/<world>/master.md`.
@@ -77,9 +77,10 @@ the owner, or your own earlier write-up, is the most valuable outcome here. Say 
   opens a new question.
 - Cap: at most 4 questions per round and 2 rounds per task opening. A new question enters a
   round only if the round also closes at least as many. A question still open after round 2
-  becomes an explicit assumption with an owner, or a `waiting_on`. There is no third round.
+  becomes an explicit assumption with an owner, or a `waiting_on` in gate.json. There is no
+  third round.
 - Ledger the decisions verbatim:
-  `/Users/you/.devwork/bin/protocolo --event <logbook.jsonl> decision "<answers>" --task <id> --project <id>`.
+  `/Users/you/.devwork/bin/task-protocol --event <logbook.jsonl> decision "<answers>" --task <id> --project <id>`.
 
 ## 5. Score the task class at opening
 
@@ -113,22 +114,28 @@ Each one is answered `[V]` from recon, or it goes into the AskUserQuestion round
 - **The environment and the box.** Which home (the personal home or the work home, by the `## This home` section
   of the home's `CLAUDE.md`); which repo, branch, base and target
   (confirmed per task; the usual flow is in `.claude/rules/git.md`); local, staging or prod;
-  which DB profile (the local one, or the owner's database client line for staging and prod);
+  which DB profile (the local one, or the owner's database client for staging and prod);
   which host runs what.
 - **Whose turn it is.** Has the owner given his account; did he say wait; is he running a command.
   One ask per turn, then stop.
 
-Inherited context is precedent, not proof: run `encuadre traps <context.md>` and re-measure
+Inherited context is precedent, not proof: run `task-frame traps <context.md>` and re-measure
 a prior diagnosis before you build on it.
 
 ## 7. Emit
 
 Write `context.md` in the task folder, never a `prompt.md`. Its frontmatter carries the keys of
-task-doc: `kind: task-context`, `role`, `task_id`, `root`, `para`, `goal`, `state`,
-`where_we_are`, `ledger`, `created`, `updated`, `source_ref`, and `entry_when`, `done_when` and
-`route`. The owner validates and freezes it with
-`! /Users/you/.devwork/bin/protocolo --validate-context <task>`; hand him that line, do not run
-it. Then stop and report. `spec.md` and `plan.md` are written
+task-doc: `kind: task-context`, `role`, `task_id`, `root`, `purpose`, `goal`, `ledger`,
+`created`, `updated`, `source_ref`, and `entry_when`, `done_when` and `route`. The living state
+(`state`, `where_we_are`, `next_step`, `waiting_on`) goes in gate.json, never in the frontmatter:
+`/Users/you/.devwork/bin/task-protocol --set <task> <key> "<value>"` writes one of them.
+The owner validates it and you freeze it: ask him one AskUserQuestion with one question,
+header `Phase`, a text that names the task id (`task_id` in gate.json) and the one word
+`validate-context`, and no other phase and no other task, for example
+`Freeze the context of <task id> (validate-context)?`, and exactly two options, `Move` (approve
+and freeze) and `Parked` (leave the context unfrozen). After `Move`, run
+`/Users/you/.devwork/bin/task-protocol --validate-context <task>` yourself, as the whole command on
+the absolute task folder; after `Parked`, run nothing. Then stop and report. `spec.md` and `plan.md` are written
 in a later turn, only after the owner says the questions are closed and gives the go for them.
 
 - `entry_when` and `done_when` are commands run in the task folder that must exit 0: a count, a
@@ -146,8 +153,8 @@ Three failures a blind reader finds and you will not:
 - A `done_when` may not hang on timing the task does not control. Ask for the timestamp of
   the most recent run and say what makes it stale.
 - Name every command in its full form. The local query runner answers from the local clone, so a staging or
-  production fact read through it is a confident wrong answer, not an error: that read is the
-  owner's database client line.
+  production fact read through it is a confident wrong answer, not an error: that read is a
+  `<client> <profile>` call, run after the owner's answer to its SQL question.
 
 Audit before handing over: a `claude -p --strict-mcp-config --model <model>` load-probe that may read only the artifact says what
 it understood, what it would do first and where it would guess.
@@ -155,6 +162,8 @@ it understood, what it would do first and where it would guess.
 ## Standing limits
 
 - You never edit a repo file and never write application code.
-- You never run SQL and never open a remote connection. Write the `.sql` file and hand over
-  the `! <client> <profile> < /absolute/path.sql` line; the owner runs it and pastes the result back.
+- SQL: write the `.sql` file and show the owner the query. A read on a profile that is not local runs
+  only after he answers one AskUserQuestion with header `SQL` whose text holds the whole command
+  (`<client> <profile> < /absolute/path.sql`), with the options `Run` and `Parked`; after `Run`
+  you run it yourself. A write runs only on the local profile. Never hand the owner a line to type.
 - Tag every claim `[V]` / `[I]` / `[X]`.

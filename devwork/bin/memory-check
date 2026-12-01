@@ -4,7 +4,7 @@
   memory-check <memory dir|--auto> [--rules <file> ...] [--days N]
 
 --auto takes the current directory's autoMemoryDirectory from .claude/settings.local.json, else the default folder of
-the Claude home in force (CLAUDE_CONFIG_DIR or ~/.claude): the Claude Code adapter, so protocolo names no Claude home.
+the Claude home in force (CLAUDE_CONFIG_DIR or ~/.claude): the Claude Code adapter, so task-protocol names no Claude home.
 
 FAIL (exit 1): MEMORY.md over 200 lines or 25,000 bytes (Claude Code loads only that much); a memory file missing from
 the index, or an index link to no file; a file without frontmatter name, description and metadata.type.

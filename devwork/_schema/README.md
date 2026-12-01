@@ -2,7 +2,7 @@
 kind: reference
 id: schema-readme
 created: 2026-08-07
-updated: 2026-09-29
+updated: 2026-11-30
 ---
 
 # Context artifact schemas
@@ -24,10 +24,10 @@ Three more were added on 2026-09-24 by decision D-7 of `tasks/brain-continuity-2
 | pallet/brief | composed per request, never stored whole | `pallet-brief.schema.json` | `brief`, `wrap` |
 | freshness rendering | the freshness block of any rendered answer | `freshness-rendering.schema.json` | `last_verified_at`, `superseded_by` |
 | world doc | `projects/<world>/master.md`, `architecture.md`, `connections.md` — the frame documents, frontmatter only | `world-doc.schema.json` | `project.root_path` — the body is reached, never copied |
-| task doc | `tasks/<id>/context.md` — the single task document, frame plus living state; since 2026-10-02 it may carry the badge fields `entity`, `route`, `out_of_scope`, `neighbours`, `world_doc` (factory-redesign logbook 77); its ledger `logbook.jsonl` reuses `logbook-event.schema.json` | `task-doc.schema.json` | `record` of type task — the living-state fields keep the names of `status.schema.json` |
+| task doc | `tasks/<id>/context.md` — the single task document, the frame; since 2026-11-30 the living state is in the task's `gate.json`, and a context.md that still carries it loads; since 2026-10-02 it may carry the badge fields `entity`, `route`, `out_of_scope`, `neighbours`, `world_doc`; its ledger `logbook.jsonl` reuses `logbook-event.schema.json` | `task-doc.schema.json` | `record` of type task — the living-state fields keep the names of `status.schema.json` |
 | task prompt | `tasks/<id>/prompt.md` — the flight plan, frontmatter plus XML sections; template `scaffolds/prompt.md`, 4 required sections (role, objective, context, output_format), the rest optional; points at the task `context.md`, never copies it (factory-redesign logbook 75) | `prompt-doc.schema.json` | none |
-| task mission | `tasks/<id>/mission-<ws>.md` in the Earth task that owns it — one mission from HQ to the Obra: one workstream, one question, one output, an established block, a return event to the task ledger; template `scaffolds/mission.md`, shape of TASK-15993 `prompt-ws1.md` (advisor-lab-20261013 FR-001) | `mission-doc.schema.json` | none |
-| protocol | a protocol document, e.g. `tasks/factory-redesign-20260911/protocol-encuadre-20261002.md`; its graph is the ```yaml graph block checked by `plan-graph` (factory-redesign logbook 77) | `protocol-doc.schema.json` | none |
+| task mission | `tasks/<id>/mission-<ws>.md` in the work-area task that owns it — one mission from the personal home to the work home: one workstream, one question, one output, an established block, a return event to the task ledger; template `scaffolds/mission.md` | `mission-doc.schema.json` | none |
+| protocol | a protocol document, e.g. `tasks/<task-id>/protocol-<topic>.md`; its graph is the ```yaml graph block checked by `plan-graph` | `protocol-doc.schema.json` | none |
 | runbook | `runbooks/<name>.md` — a work runbook under the standard (logbook 196.1); the 17 runbooks before 2026-09-29 are reference, not validated | `runbook.schema.json` | none |
 | context card | the root `context.md` of an umbrella, loaded at every session start; the JSON port of card/1 plus `para` (logbook 196.2, 200.1) | `context-card.schema.json` | `workspace` row |
 | entry | the `CLAUDE.md` of an umbrella, a world or a repo (logbook 213.4); Anthropic defines no frontmatter, so it stays minimal | `entry.schema.json` | none |
@@ -62,7 +62,7 @@ One thing the regression sweep found on the way: **`.devwork` holds no `handoff`
 
 **`world-doc.schema.json` added 2026-09-29** (brain-continuity logbook 195, rulings 2 and 3): `kind` picks the document among `master`, `architecture`, `connections`, `role` is one line of prose, `para` is the only human field, `project_id` is required under `scope: world`, and `additionalProperties: false` makes a `tipo:` document fail. Its examples are `.md` files, so the gate extracts the frontmatter first: `yq --front-matter=extract -o=json '.' examples/world-doc.example.md > /tmp/x.json && check-jsonschema --schemafile world-doc.schema.json /tmp/x.json`. Measured 2026-09-29: example exit 0, broken exit 1, and five mutation controls red, one negative control green.
 
-**`task-doc.schema.json` added 2026-09-29** (logbook 187 and 195.6): one document per task folder, `kind: task-context`, with `task_id`, `root`, `para`, the living state (`state`, `where_we_are`, `next_step`, `done_when`, `waiting_on`, same names and enum as `status.schema.json`) and `ledger`, the absolute path of the task's `logbook.jsonl`. `project_id` is optional on purpose: a task with no derivable world keeps its gap. `blocked` requires `waiting_on`. Same extraction recipe as world-doc. Measured 2026-09-29: example exit 0, broken exit 1, six mutation controls red, two negative controls green, and the manufacturer pilot's current `context.md` in the `task-card/1` dialect exits 1, which is the D.16 control.
+**`task-doc.schema.json` added 2026-09-29**: one document per task folder, `kind: task-context`, with `task_id`, `root`, `para`, the living state (`state`, `where_we_are`, `next_step`, `done_when`, `waiting_on`, same names and enum as `status.schema.json`) and `ledger`, the absolute path of the task's `logbook.jsonl`. `project_id` is optional on purpose: a task with no derivable world keeps its gap. `blocked` requires `waiting_on`. Since 2026-11-30 `state`, `where_we_are`, `next_step` and `waiting_on` live in the task's `gate.json`, written by `task-protocol --set` and declared in `gate.schema.json`; task-doc keeps them as optional properties, so a context.md of the old shape still passes and loads. Same extraction recipe as world-doc. Measured 2026-09-29: example exit 0, broken exit 1, six mutation controls red, two negative controls green, and the manufacturer pilot's current `context.md` in the `task-card/1` dialect exits 1, which is the D.16 control.
 
 **`done_when` is required in `kickoff.schema.json` since 2026-09-29** (logbook 195.5, plan A.6): an opener without a falsifiable close condition is not an opener. Measured in one block: 10 of 10 real kickoff instances under the hub still exit 0, the leg-9 prompt without `done_when` exits 1 and with an empty one exits 1. `scaffolds/00-README.md` fails as it failed before, because a scaffold carries empty required fields by design. The pre-change file is `kickoff.schema.json.bak-donewhen`.
 
@@ -78,7 +78,7 @@ Store pointers, never payloads. `reads:` is a YAML sequence of paths, and YAML s
 
 Express supersession with `replaces` and `isReplacedBy`. These are DCMI Metadata Terms, not coined vocabulary.
 
-Front-load. Position bias is measured, so the first region of a document is the reliably-read one. `next_step`, blockers and `first_action` go above narrative.
+Front-load. Position bias is measured, so the first region of a document is the reliably-read one. The next step, blockers and `first_action` go above narrative.
 
 ## Two asymmetries, both deliberate
 

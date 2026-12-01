@@ -5,7 +5,7 @@
   "description": "Ruled by the owner 2026-09-30: spec-kit outside, the decision graph inside. The frontmatter carries no state: the state of a plan is its proofs, re-run by plan-graph --run.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["kind", "role", "task_id", "ticket_ref", "spec", "para", "created", "updated"],
+  "required": ["kind", "role", "task_id", "ticket_ref", "spec", "purpose", "created", "updated"],
   "properties": {
     "kind": {"const": "task-plan"},
     "role": {"type": "string", "minLength": 1, "pattern": "^[^\\n]+$", "description": "one line of prose: the approach this plan takes"},
@@ -13,7 +13,7 @@
     "project_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
     "ticket_ref": {"type": ["string", "null"], "pattern": "^[A-Z]+-[0-9]+$"},
     "spec": {"type": "string", "pattern": "^/.+\\.md$", "description": "absolute path of the spec.md this plan answers"},
-    "para": {"type": "string", "minLength": 1, "description": "the only human field, in Spanish"},
+    "purpose": {"type": "string", "minLength": 1, "description": "the bounded objective, one sentence, in English"},
     "created": {"type": "string", "format": "date"},
     "updated": {"type": "string", "format": "date"}
   }

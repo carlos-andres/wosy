@@ -23,7 +23,7 @@
     "rol": "Build session, bounded. The owner decides and curates.",
     "alcance": "Run the baseline probe with its two controls, then write the three D-7 schemas under /Users/you/.devwork/_schema/. Nothing is mined, filled or retired in this leg.",
     "referencias": [
-      "/Users/you/.devwork/BRUJULA.md",
+      "/Users/you/.devwork/COMPASS.md",
       "/Users/you/.devwork/dist/protocol.md",
       "/Users/you/.devwork/dist/schema.md",
       "/Users/you/work/umbrella/CLAUDE.md",

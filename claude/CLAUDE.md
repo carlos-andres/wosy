@@ -39,7 +39,8 @@ Treat it as the complete result: run commands normally, and batch related comman
 - When the owner shares an external product or link, they want the concept explained and judged for this system, not the product adopted: read it, measure what is already here, recommend.
 - Do not propose phase N+1 while phase N is half done: list what its `done_when` still lacks and fix the root cause inside the phase.
 - When the owner tells you to continue until you need them, chain the planned steps without a go between them. Stop only for their decision, a new trap or something that needs their attention, batched into one AskUserQuestion round.
-- Log each verified finding to the task's `logbook.jsonl` with `protocolo --event` as it lands, one event per finding, and a `correction` event when a later check overturns a claim.
+- Log each verified finding to the task's `logbook.jsonl` with `task-protocol --event` as it lands, one event per finding, and a `correction` event when a later check overturns a claim.
+- When the owner asks for a clean cut, the cut comes right after the tasks and agents running at that moment end: let them finish, verify and log their results, write the handoff, and stop. Dispatch nothing new after the request, even when a result asks for a fix round or a next gate; put that step in the handoff.
 
 ## This home
 - In the execution phase of a bound task, follow the build-method skill.

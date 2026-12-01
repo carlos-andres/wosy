@@ -7,8 +7,12 @@
     "description",
     "done_when",
     "focus",
+    "git",
     "kind",
+    "locked",
+    "open",
     "reads",
+    "ruled_out",
     "snapshot",
     "source_ref",
     "task_id",
@@ -99,7 +103,72 @@
       "items": {
         "type": "string"
       },
-      "description": "decisions the fresh session must not re-derive or re-litigate"
+      "description": "decisions the fresh session must not re-derive or re-litigate. task-protocol --handoff writes one `<n>: <text>` per decision event of the whole ledger, the newest 40 after an `older: ...` line"
+    },
+    "ruled_out": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "dead ends: one `<n>: <text>` per discard event of the ledger, in the form of locked"
+    },
+    "open": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "unresolved issues: one `<n>: <text>` per open event that no later `closes <id>` event closed, in the form of locked, then `<Qn>: <owner>: <text>` per open question of gate.json"
+    },
+    "git": {
+      "type": "array",
+      "description": "the state of each gate.json repo when the handoff was generated; [] when gate.json names none",
+      "items": {
+        "type": "object",
+        "required": [
+          "repo"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^/"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "commit": {
+            "type": "string",
+            "maxLength": 80,
+            "description": "short hash and subject"
+          },
+          "dirty": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "lines of git status --porcelain"
+          },
+          "error": {
+            "type": "string",
+            "minLength": 1,
+            "description": "why the path gave no state: not a git work tree, or a git failure"
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "branch",
+              "commit",
+              "dirty"
+            ]
+          },
+          {
+            "required": [
+              "error"
+            ]
+          }
+        ]
+      }
     },
     "prohibitions": {
       "type": [
@@ -200,9 +269,9 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^gotcha:[0-9]+$"
+        "pattern": "^(gotcha:[0-9]+|[0-9]+: .+|older: [0-9]+ .+)$"
       },
-      "description": "function 4: the live error gotchas of the world; encuadre traps checks their freshness before work"
+      "description": "function 4: the live error gotchas of the world (gotcha:N; task-frame traps checks their freshness before work), or one `<n>: <text>` per gotcha-candidate event of the ledger, which task-protocol --handoff writes in the form of locked"
     },
     "snapshot": {
       "type": "string",

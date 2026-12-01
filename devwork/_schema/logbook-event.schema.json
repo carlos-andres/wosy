@@ -25,8 +25,8 @@
     },
     "task_id": { "type": ["string", "null"] },
     "type": {
-      "enum": ["decision", "discard", "correction", "gotcha-candidate", "verification", "delivery"],
-      "description": "the first five are srs.md B2 verbatim. delivery is added for the 0-hit counter, which is the measurement v2's stats verb already reads from a sidecar log: loads, 0-hits, latencies."
+      "enum": ["decision", "discard", "correction", "gotcha-candidate", "verification", "delivery", "open"],
+      "description": "the first five are srs.md B2 verbatim. delivery is added for the 0-hit counter, which is the measurement v2's stats verb already reads from a sidecar log: loads, 0-hits, latencies. open is an unresolved issue or an unanswered question: a later event of any type whose text starts with `closes <id>`, the full id or its trailing number, closes it, and task-protocol --handoff lists the rest."
     },
     "text": { "type": "string", "minLength": 1 },
     "pointer": {
@@ -35,7 +35,7 @@
     },
     "home": {
       "enum": ["personal", "obra"],
-      "description": "the Claude home that wrote the event: personal is /Users/you/.claude (HQ), obra is /Users/you/.claude-work. Omitted when unknown."
+      "description": "the Claude home that wrote the event: personal is /Users/you/.claude, \"obra\" is the work home, /Users/you/.claude-work. Omitted when unknown."
     },
     "supersedes": {
       "type": ["string", "null"],

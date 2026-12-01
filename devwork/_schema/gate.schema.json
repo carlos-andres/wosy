@@ -1,14 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "gate.schema.json",
-  "title": "devwork · tasks/<id>/gate.json — the one state file of a task: phase, goal, questions, entry_when, done_when, QA checklist, bound sessions and the next command. Only protocolo writes it.",
-  "description": "harness v2 R01, R05, R22, R26. The phases are graph 1 of A5. goal, entry_when and done_when are copied from context.md by protocolo --validate-context, which also records the sha256 that freezes it; protocolo --phase refuses while context.md differs from that hash, refuses to leave discovery without entry_when and done_when, and refuses closed unless done_when exits 0. A session listed in no gate.json is not gated (A4).",
+  "title": "devwork · tasks/<id>/gate.json — the one state file of a task: phase, goal, questions, entry_when, done_when, QA checklist, bound sessions and the next command. Only task-protocol writes it.",
+  "description": "harness v2 R01, R05, R22. The phases are graph 1 of A5. goal, entry_when and done_when are copied from context.md by task-protocol --validate-context, which also records the sha256 that freezes it; task-protocol --phase refuses while context.md differs from that hash, refuses to leave discovery without entry_when and done_when, and refuses closed unless done_when exits 0. A session listed in no gate.json is not gated (A4).",
   "type": "object",
   "additionalProperties": false,
   "required": ["task_id", "phase", "goal", "entry_when", "done_when", "frozen", "questions", "qa", "sessions", "next", "updated"],
   "properties": {
     "task_id": {"type": "string", "minLength": 1, "pattern": "^[a-z0-9][a-z0-9-]*$", "description": "the folder slug"},
-    "phase": {"enum": ["discovery", "planning", "execution", "qa", "closed", "continuity"], "description": "graph 1 (A5); only the owner's ! protocolo --phase moves it. continuity: the session ends and the task stays open"},
+    "phase": {"enum": ["discovery", "planning", "execution", "qa", "closed", "continuity"], "description": "graph 1 (A5); only task-protocol --phase moves it, and a move into execution or closed runs only after the owner answers the Phase question the session asks. continuity: the session ends and the task stays open"},
     "goal": {"type": ["string", "null"], "description": "context.md goal at its last --validate-context; null before it"},
     "entry_when": {"type": ["string", "null"], "minLength": 1, "description": "shell command, run in the task folder, that exits 0 when the work may start; required to leave discovery"},
     "done_when": {"type": ["string", "null"], "minLength": 1, "description": "shell command, run in the task folder; --phase closed runs it and refuses unless it exits 0"},
@@ -19,7 +19,7 @@
          "properties": {"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "sha256 of context.md when the owner validated it"},
                         "at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"}}}
       ],
-      "description": "null until protocolo --validate-context passes"
+      "description": "null until task-protocol --validate-context passes"
     },
     "questions": {
       "type": "array",
@@ -43,7 +43,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["tests", "code-review", "simplify", "ponytail-review", "security-review"],
-      "description": "R26: the fixed close checklist; each value is the id of the ledger event that records the result, null while missing",
+      "description": "the fixed close checklist; each value is the id of the ledger event that records the result, null while missing",
       "properties": {
         "tests": {"$ref": "#/$defs/result"},
         "code-review": {"$ref": "#/$defs/result"},
@@ -52,13 +52,20 @@
         "security-review": {"$ref": "#/$defs/result"}
       }
     },
-    "sessions": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}, "description": "Claude Code session ids bound by protocolo --bind"},
-    "rounds": {"type": "integer", "minimum": 0, "default": 0, "description": "R03: AskUserQuestion rounds recorded by protocolo --round; gate.py denies a round at 2 or more. Optional: a gate.json written before the field reads as 0"},
-    "approvals": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}, "description": "R046: tool_use ids of the AskUserQuestion approvals that protocolo --phase, --validate-context and --qa have spent on a task with a bound session; an id here never approves again. Optional: a gate.json written before the field reads as none"},
-    "repos": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^/"}, "description": "A10: absolute paths of the task's repos, which gate.py lets Claude write in execution. Optional; no protocolo command writes it yet"},
+    "sessions": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}, "description": "Claude Code session ids bound by task-protocol --bind"},
+    "rounds": {"type": "integer", "minimum": 0, "default": 0, "description": "R03: AskUserQuestion rounds recorded by task-protocol --round; gate.py denies a round at 2 or more. Optional: a gate.json written before the field reads as 0"},
+    "approvals": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}, "description": "R046: tool_use ids of the AskUserQuestion approvals that task-protocol --phase, --validate-context, --qa, --bind, --round and --answer have spent on a task with a bound session; an id here never approves again. Optional: a gate.json written before the field reads as none"},
+    "repos": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^/"}, "description": "A10: absolute paths of the task's repos, whose git state task-protocol --handoff reports. Optional; no task-protocol command writes it yet"},
+    "state": {"enum": ["open", "in-progress", "blocked", "in-verification", "closed"], "description": "R18 living state, with where_we_are, next_step and waiting_on: written by task-protocol --set, never in context.md. Optional: a task whose gate.json lacks one reads it from the context.md frontmatter of the old shape"},
+    "where_we_are": {"type": "string", "minLength": 1},
+    "next_step": {"type": ["string", "null"]},
+    "waiting_on": {"type": ["string", "null"]},
     "next": {"type": ["string", "null"], "description": "the next command, recomputed on every write"},
     "updated": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"}
   },
+  "allOf": [
+    {"if": {"properties": {"state": {"const": "blocked"}}, "required": ["state"]}, "then": {"required": ["waiting_on"], "properties": {"waiting_on": {"type": "string", "minLength": 1}}}}
+  ],
   "$defs": {
     "result": {"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z-[0-9]+$"}
   }

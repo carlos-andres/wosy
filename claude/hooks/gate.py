@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""gate.py: the phase gate of a task-bound session (harness v2 R02, R03, R12, R13, R22, R24; A4, A10).
+"""gate.py: the phase gate of a task-bound session (harness v2 R02, R03, R08, R09, R22; A4, A10).
 
 PreToolUse on Write, Edit, MultiEdit, NotebookEdit and AskUserQuestion, and a stage of dispatch-bash.sh for Bash.
 Exit 0 allows, exit 2 denies with the reason on stderr. A session is bound when <bind dir>/<session_id> names its task
 folder; the bind dir is $GATE_BIND_DIR, else $CLAUDE_CONFIG_DIR/state/bind, else state/bind of the home holding this file.
-An unbound session is never judged. A broken binding blocks every write and lets reads and AskUserQuestion through.
+A database client off the local profile (R08) and a delete outside a .devwork folder and the temporary folders (R09) are
+judged in every session; nothing else of an unbound session is. A broken binding blocks every write the gate resolves to
+a file and lets reads and AskUserQuestion through; a write target the gate cannot resolve is not judged.
 """
 import json, os, re, sys
 
-PROTOCOLO = "/Users/you/.devwork/bin/protocolo"
+TASK_PROTOCOL = "/Users/you/.devwork/bin/task-protocol"
+PROTOCOL_NAMES = ("task-protocol", "protocolo")  # old name, kept for one cycle
 ORDER = ("discovery", "planning", "execution", "qa", "closed", "continuity")
-HANDOFF = ("backup/", "next-session-prompt.md")
-WRITE = {"discovery": ("research/",) + HANDOFF, "planning": ("research/", "prd.md", "spec.md", "plan.md", "proofs/") + HANDOFF,
-         "execution": ("research/", "prd.md", "spec.md", "plan.md", "proofs/", "sql/", "bin/") + HANDOFF,
-         "qa": ("research/qa/",) + HANDOFF, "closed": (), "continuity": HANDOFF}
 PROTECTED = ("gate.json", "gate.json.tmp", "logbook.jsonl", "logbook.seal")
 ROUND_MARK = "gate.json.round-failed"
 # The options of each deleting or creating command whose value is the next word, so that word is no operand.
@@ -21,9 +20,6 @@ VALUE_OPTS = {"rm": (), "truncate": ("-s", "-r"), "touch": ("-r", "-t", "-d"), "
 TAR_VAL = set("fCbTXgKNV")
 TAR_LONG = {"--create": "c", "--append": "r", "--update": "u", "--catenate": "A", "--concatenate": "A", "--extract": "x",
             "--get": "x", "--to-stdout": "O", "--file": "f", "--directory": "C"}
-LAYOUT = (("gate.json", "logbook.jsonl", "context.md", "spec.md", "prd.md", "plan.md", "next-session-prompt.md"),
-          ("research/", "sql/", "proofs/", "bin/", "backup/", "archive/"))
-SQL = {"mysql", "mysqlp", "psql", "sqlite3"}
 INTERP = re.compile(r"^(python[0-9.]*|perl|node|ruby|php)$")
 SHELLS = {"bash", "sh", "zsh"}
 SKIP = {"rtk", "proxy", "builtin", "export", "declare", "typeset", "local", "readonly",
@@ -50,6 +46,16 @@ OPS = (">>", ">|", ">&", "&>>", "&>", "&&", "||", "|&", "<<<", "<<-", "<<", "<&"
 SEPS = {";", "&&", "||", "|", "&", "|&", "(", "\n", ";;"}
 KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "time"}
 UNKNOWN = None
+# The one test every Bash call pays; only a match runs the R08 and R09 judge.
+OWNER_HINT = re.compile(r"(?<![\w-])(?:mysqlp?|psql|rm|rmdir|unlink|shred|clean|trash)(?![\w-])|-delete\b|--del\b")
+# validate-bash.sh:180-181, so both hooks see the same client calls and the same local profile.
+DB_CLIENT = re.compile(r"(^|[;&|(])[^\S\n]*([^\s;&|]*/)?(mysql|mysqlp|psql)(\s|$)", re.M)
+DB_LOCAL = re.compile(r"(mysqlp\s+|--login-path=)local(\s|$)", re.M)
+TEMP = ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders")
+DB_NAMES = ("mysql", "mysqlp", "psql")
+RSYNC_VAL = ("-e", "-f", "-B", "-M", "-T", "--rsh", "--filter", "--exclude", "--include", "--exclude-from", "--include-from",
+             "--files-from", "--log-file", "--temp-dir", "--backup-dir", "--partial-dir", "--compare-dest", "--copy-dest",
+             "--link-dest", "--chmod", "--chown", "--suffix", "--rsync-path", "--password-file", "--out-format")
 
 
 class Deny(Exception):
@@ -467,20 +473,20 @@ def absolute(t, cwd, vars_):
     return os.path.normpath(p if os.path.isabs(p) else os.path.join(cwd, p))
 
 
-def analyse(cmd, cwd, vars_, depth=0):
-    """(write targets as (absolute path or UNKNOWN, raw, hard-link source), argvs) of a shell command. A target at or
-    under a link that an earlier `ln` of the same command made is UNKNOWN: the link does not exist yet, so realpath
-    cannot follow it. A cwd the gate cannot follow (`cd -`, an unresolved cd, popd) is UNKNOWN, so a later relative
-    target is UNKNOWN; a subshell's cd and assignments end at its `)`, and a cd in a pipeline or in the background
-    changes nothing. Every $( ) and backtick body is analysed as a command of its own."""
-    targets, argvs, links = [], [], []
+def analyse(cmd, cwd, vars_, depth=0, dels=None):
+    """(write targets as (absolute path or UNKNOWN, hard-link source), argvs) of a shell command. A cwd the gate cannot
+    follow (`cd -`, an unresolved cd, popd) is UNKNOWN, so a later relative target is UNKNOWN; a subshell's cd and
+    assignments end at its `)`, and a cd in a pipeline or in the background changes nothing. Every $( ) and backtick
+    body is analysed as a command of its own, and a shell -c, eval or ssh command down to three levels of nesting. A dels
+    list gets the absolute path, or UNKNOWN, of every operand a deleting command removes, and UNKNOWN for a deeper level
+    whose text matches OWNER_HINT."""
+    targets, argvs = [], []
 
     def add(fs, c, src=False):
         for f in fs:
             p = UNKNOWN if f is UNKNOWN or f == UNREAD else expand(f, vars_)
             p = p if p is UNKNOWN or os.path.isabs(p) else UNKNOWN if c is UNKNOWN else os.path.join(c, p)
-            u = p is not UNKNOWN and any((a := os.path.normpath(p)) == ln or a.startswith(ln + os.sep) for ln in links)
-            targets.append((UNKNOWN if u else p, f, src))
+            targets.append((p, src))
 
     # Lazy, so a segment's assignments and cd reach only the segments after it.
     def runs():
@@ -499,7 +505,7 @@ def analyse(cmd, cwd, vars_, depth=0):
                 continue
             piped, prev = seg["op"] in ("|", "|&", "&") or prev in ("|", "|&"), seg["op"]
             for body in seg["s"]:
-                t2, a2 = analyse(body, cwd, dict(vars_), depth)
+                t2, a2 = analyse(body, cwd, dict(vars_), depth, dels)
                 targets += t2
                 argvs += a2
             outs = []
@@ -512,6 +518,8 @@ def analyse(cmd, cwd, vars_, depth=0):
         if not argv:
             continue
         argvs.append(argv)
+        if dels is not None:
+            dels += [absolute(t, cwd, vars_) for t in deletes(argv)]
         name, args, found = os.path.basename(argv[0]), argv[1:], []
         shell_c = next((k for k, a in enumerate(args) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a)), None) if name in SHELLS else None
         if name in ("cd", "pushd", "popd"):
@@ -566,10 +574,7 @@ def analyse(cmd, cwd, vars_, depth=0):
         elif name == "sort":
             found += opt_files(args, r"-[bdfgiMhnRrsuVcCmz]*o(.*)|--output(?:=(.*))?")
         elif name == "rsync":
-            pos = positionals(args, ("-e", "-f", "-B", "-M", "-T", "--rsh", "--filter", "--exclude", "--include",
-                                     "--exclude-from", "--include-from", "--files-from", "--log-file", "--temp-dir",
-                                     "--backup-dir", "--partial-dir", "--compare-dest", "--copy-dest", "--link-dest",
-                                     "--chmod", "--chown", "--suffix", "--rsync-path", "--password-file", "--out-format"))
+            pos = positionals(args, RSYNC_VAL)
             # A colon before the first slash names a remote host, as rsync itself reads it.
             found += [p for p in pos[-1:] if len(pos) > 1 and not re.match(r"[^/]*:", p)]
         elif re.fullmatch(r"[gmn]?awk", name):
@@ -592,22 +597,22 @@ def analyse(cmd, cwd, vars_, depth=0):
                 paths = positionals(rest, ("-s", "--source")) + \
                     [UNKNOWN for a in rest if a.startswith("--pathspec-from-file")]
                 found += [p if p is UNKNOWN else os.path.join(*base, p) for p in paths]
-        elif shell_c is not None or name == "eval" and args:
-            inner = " ".join(args) if name == "eval" else (positionals(args[shell_c + 1:], ("-o", "-O")) or [""])[0]
-            if depth >= 3:
-                deny("R24 nesting limit", f"`{name}` nests a fourth shell -c or eval, past the gate's nesting limit of 3, so the "
-                     f"gate cannot judge `{inner[:80]}`. Run it with fewer levels of nesting.")
-            t2, a2 = analyse(inner, cwd, dict(vars_), depth + 1)
-            targets += t2
-            argvs += a2
+        elif shell_c is not None or name in ("eval", "ssh") and args:
+            inner = " ".join(args) if name == "eval" else ssh_command(args) if name == "ssh" else \
+                (positionals(args[shell_c + 1:], ("-o", "-O")) or [""])[0]
+            # A command ssh runs is judged for R08 and R09 only: its files and its cwd are on the remote host.
+            if depth < 3:
+                t2, a2 = analyse(inner, UNKNOWN if name == "ssh" else cwd, dict(vars_), depth + 1, dels)
+                targets += t2 if name != "ssh" else []
+                argvs += a2
+            elif dels is not None and OWNER_HINT.search(inner):
+                dels.append(UNKNOWN)
         elif INTERP.match(name):
             code = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-c", "-e", "-E", "-r")] + seg["b"]
             found += code_targets("\n".join(code))
             if name == "perl" and any(re.match(r"^-[A-Za-z]*i", a) for a in args):
                 found += positionals(args, ("-e", "-E"))
         add(found, cwd)
-        if name == "ln":
-            links += [a for f in found if (a := absolute(f, cwd, vars_)) is not UNKNOWN]
     return targets, argvs
 
 
@@ -618,77 +623,56 @@ def git_sub(args):
     return (args[i], args[i + 1:]) if i < len(args) else (None, [])
 
 
-def branch_write(sub, rest):
-    if sub == "commit":
-        return "commit"
-    if sub == "checkout" and any(a in ("-b", "-B", "--orphan") for a in rest):
-        return "checkout -b"
-    if sub == "switch" and any(a in ("-c", "-C", "--create", "--force-create", "--orphan") for a in rest):
-        return "switch -c"
-    if sub == "branch":
-        if any(a in ("--list", "-l") for a in rest):
-            return None
-        pos = positionals(rest, ("--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format"))
-        flags = {"-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u", "--delete", "--move", "--copy", "--force",
-                 "--set-upstream-to", "--unset-upstream", "--edit-description"}
-        if pos or flags & set(rest) or any(a.startswith("--set-upstream-to=") for a in rest):
-            return "branch"
-    if sub in ("merge", "cherry-pick", "revert", "am", "rebase"):
-        return sub
-    if sub == "tag":
-        if any(a in ("-l", "--list", "-v", "--verify") for a in rest):
-            return None
-        pos = positionals(rest, ("--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort",
-                                 "--format", "-m", "-F", "-u", "--message", "--file", "--local-user", "--cleanup"))
-        flags = {"-a", "-s", "-f", "-d", "-m", "-F", "-u", "-e", "--annotate", "--sign", "--force", "--delete", "--message",
-                 "--file", "--local-user", "--edit"}
-        if pos or flags & set(rest) or any(a.startswith(("--message=", "--file=")) for a in rest):
-            return "tag"
-    return None
+def ssh_command(args):
+    """The text of the remote command of `ssh [options] host command...`, else ""."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] == "--":
+            i += 1
+            break
+        i += 2 if re.fullmatch(r"-[46AaCfGgKkMNnqsTtVvXxYy]*[BbcDEeFIiJLlmOoPpQRSWw]", args[i]) else 1
+    return " ".join(args[i + 1:])
 
 
-GH_VAL = {"-b", "--body", "-F", "--body-file", "-t", "--title", "-B", "--base", "-H", "--head", "-R", "--repo", "-T",
-          "--template", "-A", "--author-email", "--subject", "--match-head-commit", "--add-label", "--remove-label",
-          "--add-reviewer", "--remove-reviewer", "--add-assignee", "--remove-assignee", "--add-project", "--remove-project",
-          "--milestone"}
-API_VAL = ("-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header", "--input", "-q", "--jq", "-t",
-           "--template", "--cache", "-p", "--preview", "--hostname")
-
-
-def publish(argv):
-    """(the command family as the publish gate names it, the PR or issue number or branch positionals it carries)."""
+def deletes(argv):
+    """The operands a deleting command removes, else []: rm, rmdir, unlink, trash, shred -u, the start paths of find
+    -delete (a find -exec rm runs as an rm of ARG), the pathspecs, else the work tree, of a forced git clean, the pathspecs
+    of git rm without --cached, and the destination of rsync with a --delete option (UNKNOWN on a remote host)."""
     name, args = os.path.basename(argv[0]), argv[1:]
+    if name in ("rm", "rmdir", "unlink", "trash"):
+        return positionals(args)
+    if name == "rsync" and any(re.fullmatch(r"--del(ete(-[a-z-]+)?)?", a) for a in args):
+        pos = positionals(args, RSYNC_VAL)
+        return [UNKNOWN if re.match(r"[^/]*:", p) else p for p in pos[-1:] if len(pos) > 1]
+    if name == "shred" and any(a == "--remove" or a.startswith("--remove=") or re.fullmatch(r"-[A-Za-z]*u[A-Za-z]*", a) for a in args):
+        return positionals(args, ("-n", "-s"))
+    if name == "find" and "-delete" in args:
+        out, i = [], 0
+        while i < len(args) and args[i] in ("-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x", "-f"):
+            out += args[i + 1:i + 2] if args[i] == "-f" else []
+            i += 2 if args[i] == "-f" else 1
+        while i < len(args) and not args[i].startswith(("-", "(", "!")):
+            out, i = out + [args[i]], i + 1
+        return out or ["."]
     if name == "git":
         sub, rest = git_sub(args)
-        return ("git push", positionals(rest, ("-o", "--push-option", "--repo", "--receive-pack", "--exec"))[1:]) \
-            if sub == "push" else None
-    if name != "gh" or len(args) < 2:
-        return None
-    a, b = args[0], args[1]
-    if a == "pr" and b in ("create", "comment", "review", "merge", "edit") or a == "issue" and b == "comment":
-        # gh pr merge reads -m, -r, -s and -d as switches; the other subcommands take a value after them.
-        val = GH_VAL | ({"-r", "--reviewer", "-a", "--assignee", "-l", "--label", "-m", "-p", "--project"} if b != "merge" else set())
-        return f"gh {a} {b}", positionals(args[2:], val)[:1]
-    if a == "repo" and b == "create" and "--public" in args:
-        return "gh repo create", []
-    if a == "repo" and b == "edit" and any(x in ("public", "--visibility=public") for x in args):
-        return "gh repo edit", []
-    end = positionals(args[1:], API_VAL)[:1] if a == "api" else []
-    if not end or not re.search(r"/(?:pulls|issues)/\d+/(?:comments|reviews)|/pulls/?$", end[0]):
-        return None
-    method = [m.upper() for m in opt_files(args[1:], r"-X(.+)?|--method(?:=(.*))?")]
-    field = any(x in ("-f", "-F", "--field", "--raw-field", "--input") or
-                x.startswith(("-f", "-F", "--field=", "--raw-field=", "--input=")) for x in args[1:])
-    if field or {"POST", "PATCH", "PUT"} & set(method):
-        return "gh api", re.findall(r"/(?:pulls|issues)/(\d+)", end[0])[:1]
-    return None
+        if sub == "clean" and any(a == "--force" or re.fullmatch(r"-[A-Za-z]*f[A-Za-z]*", a) for a in rest):
+            pre = args[:len(args) - len(rest) - 1]
+            base = [pre[k + 1] for k in range(len(pre) - 1) if pre[k] == "-C"]
+            return [os.path.join(*base, p) for p in positionals(rest, ("-e", "--exclude")) or ["."]]
+        if sub == "rm" and not {"--cached", "-n", "--dry-run"} & set(rest):
+            pre = args[:len(args) - len(rest) - 1]
+            base = [pre[k + 1] for k in range(len(pre) - 1) if pre[k] == "-C"]
+            return [os.path.join(*base, p) for p in positionals(rest)] + \
+                [UNKNOWN for a in rest if a.startswith("--pathspec-from-file")]
+    return []
 
 
 def last_answer(path):
     """(questions, answers, tool_use id) of the last AskUserQuestion answered after the owner's last prompt in the transcript
     tail, or None. A prompt queued during a turn counts as the owner's prompt; a sidechain entry never counts. Answers count
     only for an AskUserQuestion call seen in the tail, and any others fail closed. The questions come from the tool
-    result, else from the call. protocolo carries a copy of this reader; proofs/C6-caller.sh holds the two to one decision."""
+    result, else from the call. task-protocol carries a copy of this reader; proofs/C6-caller.sh holds the two to one decision."""
     try:
         with open(path, "rb") as f:
             f.seek(0, 2)
@@ -732,143 +716,181 @@ def named(text, word):
     return re.search(r"(?<![\w./-])" + re.escape(word) + r"(?![\w/-]|\.\S)", text) is not None
 
 
-def approved(path, act, tokens):
-    """True when the last answered AskUserQuestion of the turn has a question with header Publish whose text names act
-    and every token on word boundaries, and the owner chose the label Publish for it."""
-    got = last_answer(path)
-    return bool(got) and any(isinstance(q, dict) and q.get("header") == "Publish" and
-                             got[1].get(q.get("question")) in ("Publish", ["Publish"]) and
-                             all(named(str(q.get("question")), x) for x in [act] + tokens) for q in got[0])
-
-
 # The header of an approval question and the option label that approves.
-PAIRS = {"Publish": "Publish", "Phase": "Mover", "QA": "Registrar"}
-REVIEW = ("code-review", "simplify", "ponytail-review", "security-review")
+PAIRS = {"Publish": "Publish", "Phase": "Move", "QA": "Record", "Bind": "Bind", "Register": "Record", "SQL": "Run",
+         "Delete": "Delete"}
+
+
+def phase_ask(tid, t, word):
+    """How a phase move or a freeze happens: the session asks the owner one Phase question, then runs task-protocol itself."""
+    vc = word == "validate-context"
+    yes, no, cmd, q = (("approve and freeze", "leave the context unfrozen", f"--validate-context {t}",
+                        f"Freeze the context of {tid} (validate-context)?") if vc else
+                       ("approve the move", "stay in this phase", f"--phase {t} {word}", f"Move {tid} to {word}?"))
+    return (f"the session asks the owner one AskUserQuestion with one question: header `Phase`, a text that names the task id "
+            f"`{tid}` and the one word `{word}`, and no other phase and no other task, for example `{q}`, and exactly two "
+            f"options, labelled `{PAIRS['Phase']}` ({yes}) and `Parked` ({no}); after `{PAIRS['Phase']}` it runs "
+            f"`{TASK_PROTOCOL} {cmd}` itself")
 
 
 def approval_round(qs):
-    """True for a round of exactly one question whose header is Publish, Phase or QA and that offers its pair's label."""
+    """True for a round of exactly one question whose header is a key of PAIRS and that offers its pair's label."""
     return (isinstance(qs, list) and len(qs) == 1 and isinstance(qs[0], dict) and qs[0].get("header") in PAIRS
             and any(isinstance(o, dict) and o.get("label") == PAIRS[qs[0]["header"]] for o in qs[0].get("options") or []))
 
 
 def move_key(mode, arg):
-    """(header, the word the text names, the alternatives of that word) of a gated protocolo call."""
-    if mode == "--qa":
-        return "QA", arg, REVIEW
+    """(header, the word the text names, the alternatives of that word) of a gated task-protocol call; the word None
+    asks for the task id alone."""
+    if mode in ("--bind", "--round", "--answer"):
+        return ("Bind" if mode == "--bind" else "Register"), arg if mode == "--answer" else None, ()
     return "Phase", "validate-context" if mode == "--validate-context" else arg, ORDER + ("validate-context",)
 
 
-def move_approval(path, task_id, mode, arg, spent, result=None):
-    """The tool_use id that approves `protocolo <mode> <task> [arg] [result]`, or None: the last AskUserQuestion answered
+def move_approval(path, task_id, mode, arg, spent):
+    """The tool_use id that approves `task-protocol <mode> <task> [arg]`, or None: the last AskUserQuestion answered
     after the owner's last prompt has one question with the mode's header, the owner chose its pair's label, the text names the
-    task id and the word on word boundaries and no other alternative of the word, for --qa it names exactly one of pass
-    and fail and that is the call's result, and the id is not in spent. protocolo carries a copy of this function."""
+    task id and the word on word boundaries and no other alternative of the word, and the id is not in spent.
+    task-protocol carries a copy of this function."""
     got = last_answer(path)
     if not got or len(got[0]) != 1 or not isinstance(got[0][0], dict) or got[2] in spent:
         return None
     header, word, alts = move_key(mode, arg)
     q, label = got[0][0], PAIRS[header]
     text = str(q.get("question"))
-    ok = (word and q.get("header") == header and got[1].get(q.get("question")) in (label, [label]) and named(text, task_id)
-          and named(text, word) and not any(named(text, x) for x in alts if x != word)
-          and (mode != "--qa" or [x for x in ("pass", "fail") if named(text, x)] == [result]))
+    ok = (word != "" and q.get("header") == header and got[1].get(q.get("question")) in (label, [label])
+          and named(text, task_id) and (word is None or named(text, word)) and not any(named(text, x) for x in alts if x != word))
     return got[2] if ok else None
 
 
-def allowed(rel, ws):
-    return any(rel == w.rstrip("/") or w.endswith("/") and rel.startswith(w) for w in ws)
+def asked(path, header):
+    """The text of the last AskUserQuestion answered after the owner's last prompt when it is one question with this header
+    and the owner chose its pair's label, else None."""
+    got = last_answer(path)
+    if not got or len(got[0]) != 1 or not isinstance(got[0][0], dict) or got[0][0].get("header") != header:
+        return None
+    q = got[0][0]
+    return str(q.get("question")) if got[1].get(q.get("question")) in (PAIRS[header], [PAIRS[header]]) else None
+
+
+def ask(header, names, example, yes, no, then):
+    """How an owner step happens: the session asks the owner one approval question, then runs the command itself."""
+    return (f"the session asks the owner one AskUserQuestion with one question: header `{header}`, a text that {names}, for "
+            f"example `{example}`, and exactly two options, labelled `{PAIRS[header]}` ({yes}) and `Parked` ({no}); after "
+            f"`{PAIRS[header]}` it runs {then} itself")
+
+
+def bind_ask(tid, t, sid):
+    return ask("Bind", f"names the task id `{tid}`", f"Bind this session to {tid}?", "bind the session", "stay as it is",
+               f"`{TASK_PROTOCOL} --bind {t} --session {sid}`")
+
+
+def register_ask(tid, t, qid=None):
+    """The Register question of `--round` (qid None) or `--answer <qid>`."""
+    if qid is None:
+        return ask("Register", f"names the task id `{tid}`", f"Record the last question round of {tid}?", "record it",
+                   "record nothing", f"`{TASK_PROTOCOL} --round {t}`")
+    return ask("Register", f"names the task id `{tid}` and the question id `{qid}`", f"Record the owner's answer to {qid} of {tid}?",
+               "record it", "record nothing", f"`{TASK_PROTOCOL} --answer {t} {qid} \"<answer>\"`")
+
+
+def free(p):
+    """True for a path strictly under a folder named .devwork or under a temporary folder, by its real path."""
+    r = os.path.realpath(p)
+    roots = {os.path.realpath(t) for t in TEMP + ((os.environ["TMPDIR"],) if os.environ.get("TMPDIR") else ())}
+    return ".devwork" in r.split(os.sep)[:-1] or any(r.startswith(t + os.sep) for t in roots if t != os.sep)
+
+
+def task_of(ref, cwd):
+    """The real path of the task folder a task-protocol argument names, the folder or its context.md, else None."""
+    p = os.path.realpath(os.path.join(cwd or "/", ref)) if ref else None
+    return os.path.dirname(p) if p and os.path.basename(p) == "context.md" else p
+
+
+def task_gate(folder):
+    """(task id, spent approvals) of a task folder as task-protocol reads them: its gate.json, else the folder name."""
+    try:
+        g = json.load(open(os.path.join(folder, "gate.json"), encoding="utf-8"))
+        return str(g["task_id"]), g.get("approvals") or []
+    except (OSError, ValueError, KeyError, TypeError):
+        return os.path.basename(folder or "") or "<task id>", []
 
 
 def one_writer(p, st, via):
     if os.path.basename(p).lower() in PROTECTED or p.startswith(st["bind"] + os.sep) or p == st["bind"]:
-        deny("R22 one writer", f"{via} writes {p}. gate.json, the ledger and the bind index are written only by protocolo, "
-             f"in every phase. Record an event with `{PROTOCOLO} --event <logbook.jsonl> <type> \"<text>\"`; a phase move is "
-             f"The owner's `! {PROTOCOLO} --phase {st['task'] or '<task>'} <phase>`.")
+        deny("R22 one writer", f"{via} writes {p}. gate.json, the ledger and the bind index are written only by task-protocol, "
+             f"in every phase. Record an event with `{TASK_PROTOCOL} --event <logbook.jsonl> <type> \"<text>\"`; for a phase move "
+             + phase_ask((st["gate"] or {}).get("task_id") or "<task id>", st["task"] or "<task>", "<phase>") + ".")
 
 
-def claude_home(transcript):
-    """CLAUDE_CONFIG_DIR, else the home whose projects/<folder>/ holds the transcript; never an assumed ~/.claude."""
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
-        return os.path.realpath(os.environ["CLAUDE_CONFIG_DIR"])
-    d = os.path.dirname(transcript or "")
-    while d and d != os.path.dirname(d):
-        if os.path.basename(os.path.dirname(d)) == "projects":
-            return os.path.realpath(os.path.dirname(os.path.dirname(d)))
-        d = os.path.dirname(d)
-    return None
-
-
-def outside_ok(p, st):
-    """True for the two places outside its task a bound session writes: <home>/projects/<one folder>/memory/ and below,
-    and the _scratch/ of the umbrella whose .devwork/tasks/ holds the task."""
-    t, home = st["task"], st.get("home")
-    root = os.path.dirname(os.path.dirname(t))
-    if os.path.basename(os.path.dirname(t)) == "tasks" and os.path.basename(root) == ".devwork" and \
-            p.startswith(os.path.join(root, "_scratch") + os.sep):
-        return True
-    parts = os.path.relpath(p, os.path.join(home, "projects")).split(os.sep) if home else []
-    return len(parts) > 2 and parts[0] != os.pardir and parts[1] == "memory"
-
-
-def check_path(path, raw, st, via):
-    if path is UNKNOWN:
-        deny("R24 phase write list", f"{via} writes to `{raw}` and the gate cannot resolve it to a file. Write the literal path, "
-             "or use the Write tool, so the gate can judge it.")
-    if path in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty") or path.startswith("/dev/fd/"):
+def check_path(path, st, via):
+    if path is UNKNOWN or path in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty") or path.startswith("/dev/fd/"):
         return
     p = os.path.realpath(path)
     one_writer(p, st, via)
     if st["error"]:
         deny("gate state", f"{st['error']} The write to {p} was not judged, so it is blocked.")
-    t, phase, frozen = st["task"], st["gate"]["phase"], st["gate"].get("frozen")
-    if p == t or p.startswith(t + os.sep):
-        rel = p[len(t) + 1:]
-        if rel == "context.md" and frozen:
-            deny("R22 frozen context.md", f"{via} changes {p}, which the owner validated at {frozen.get('at')}. A change is his: he edits "
-                 f"it and runs `! {PROTOCOLO} --validate-context {t}`.")
-        if allowed(rel, WRITE[phase]) or rel == "context.md" and phase == "discovery":
-            return
-        top = rel.split(os.sep)[0]
-        if top and top not in {n.rstrip("/") for n in LAYOUT[0] + LAYOUT[1]} and not os.path.lexists(os.path.join(t, top)):
-            ext = os.path.splitext(rel)[1]
-            kind = "sql/" if ext == ".sql" else "bin/" if ext in (".sh", ".py") else ""
-            put = {"discovery": "research/" + kind, "planning": "research/" + kind, "execution": kind or "research/",
-                   "qa": "research/qa/", "continuity": "backup/"}.get(phase)
-            deny("R20 task layout", f"{via} creates the top-level {'folder' if os.sep in rel else 'file'} {top} in {t}, outside "
-                 f"the fixed task layout: files {', '.join(LAYOUT[0])}; folders {', '.join(LAYOUT[1])}. "
-                 + (f"Put it under {put} in phase {phase}." if put else f"Phase {phase} writes only what protocolo generates; "
-                    f"The owner reopens the task with `! {PROTOCOLO} --phase {t} <phase>`."))
-        later = next((q for q in ORDER if allowed(rel, WRITE[q])), None)
-        way = (f"{rel} opens in phase {later}: the owner moves the phase with `! {PROTOCOLO} --phase {t} {later}`."
-               if later and ORDER.index(later) > ORDER.index(phase) else "The owner moves the phase with "
-               f"`! {PROTOCOLO} --phase {t} <phase>` when the work needs it.")
-        deny("R02 phase write list", f"{via} writes {rel} in phase {phase}, which writes only: "
-             f"{', '.join(WRITE[phase]) or 'nothing'}. {way}")
-    if phase not in ("closed", "continuity") and outside_ok(p, st):
+
+
+def judge_owner(cmd, cwd, transcript):
+    """R08 and R09, in every session: a database client off the local profile, and a delete of a path outside a .devwork
+    folder and the temporary folders, also behind a wrapper (rtk, env, timeout, sudo, ssh...), run only after the owner's
+    answer to one approval question that names them. A write off the local profile never reaches here: validate-bash.sh,
+    an earlier stage, refuses it whatever the answer. Outside both rules: a client or a delete inside a script file, a
+    database driver or a delete in inline interpreter code, a delete behind an alias, a move out of a folder, and a
+    truncation by a redirect."""
+    whole = " ".join(cmd.split())
+    dels = []
+    _, argvs = analyse(cmd, cwd or UNKNOWN, {}, dels=dels)
+    if (DB_CLIENT.search(cmd) or any(os.path.basename(a[0]) in DB_NAMES for a in argvs)) and not DB_LOCAL.search(cmd):
+        text = asked(transcript, "SQL")
+        if text is None or whole not in " ".join(text.split()):
+            deny("R08 sql", "this command runs a database client on a profile that is not local, and the owner approves every read "
+                 "there; a client inside a script file and a database driver in inline interpreter code are outside this "
+                 "rule. To run it, " + ask("SQL", f"holds the whole command `{whole}`", f"Run on the remote profile: {whole}?",
+                                           "run this read", "do not run it", "the same command") + ".")
+    out = [p for p in dels if p is UNKNOWN or not free(p)]
+    if not out:
         return
-    repos = [os.path.realpath(r) for r in st["gate"].get("repos") or []]
-    if phase == "execution" and any(p == r or p.startswith(r + os.sep) for r in repos):
-        return
-    deny("R02 phase write list", f"{via} writes {p}, outside the task folder {t}. Phase {phase} writes only inside it"
-         + (f" and in the task's repos ({', '.join(repos) or 'none listed in gate.json'})" if phase == "execution" else "")
-         + ". Write under research/ instead, or ask the owner.")
+    paths, blind = sorted({p for p in out if p is not UNKNOWN}), UNKNOWN in out
+    text = asked(transcript, "Delete")
+    if text is None or not all(named(text, p) for p in paths) or blind and whole not in " ".join(text.split()):
+        what = ", ".join(f"`{p}`" for p in paths) + (" and " if paths and blind else "") + ("a target the gate cannot resolve" * blind)
+        names = (f"names every path it deletes, {', '.join(paths)}" if paths else "") + (", and " if paths and blind else "") \
+            + (f"holds the whole command `{whole}`" if blind else "")
+        deny("R09 delete", f"this command deletes {what}, outside a .devwork folder and the temporary folders, and the owner approves "
+             "every such delete; a delete inside a script file, behind an alias or in inline interpreter code, a move out of "
+             "a folder and a truncation by a redirect are outside this rule. To run it, "
+             + ask("Delete", names, f"Delete {', '.join(paths) or whole}?", "delete it", "keep it", "the same command")
+             + ".")
 
 
 def judge_bash(cmd, cwd, st, transcript):
     targets, argvs = analyse(cmd, cwd or st.get("task") or "/", {})
     for argv in argvs:
         name = os.path.basename(argv[0])
-        if name in SQL:
-            deny("R12 SQL by the owner only", f"`{name}` is a SQL client, and the owner runs every query. Write the query to a .sql file under "
-                 "research/sql/ (or sql/ in execution) and hand the owner the one `! ` line that runs it.")
         pr = positionals(argv[1:], ("-W", "-X", "-c", "-m"))[:1] if INTERP.match(name) else argv[:1]
-        if not (pr and os.path.basename(pr[0]).lower() == "protocolo"):
+        if not (pr and os.path.basename(pr[0]).lower() in PROTOCOL_NAMES):
             continue
-        if {"--bind", "--round", "--answer"} & set(argv):
-            deny("R02 phase moves", "protocolo --bind, --round and --answer change gate.json, and only the owner runs them, with "
-                 "a `! ` line. Hand him the line.")
         rest = argv[argv.index(pr[0]) + 1:]
+        for mode in ("--bind", "--round", "--answer"):
+            if mode not in rest:
+                continue
+            ref = (rest[rest.index(mode) + 1:][:1] or [""])[0]
+            qid = (rest[rest.index(mode) + 2:][:1] or [""])[0] if mode == "--answer" else None
+            target = task_of(ref, cwd or st["task"])
+            # A bind may name another task; it is approved by that task's id and spent into that task's gate.json.
+            tid, spent = task_gate(target) if mode == "--bind" else (
+                (st["gate"]["task_id"], st["gate"].get("approvals") or []) if not st["error"] else ("<task id>", []))
+            if (mode == "--bind" or not st["error"]) and move_approval(transcript, tid, mode, qid, spent):
+                if mode == "--bind" or target == st["task"]:
+                    continue
+                deny("R02 own task", f"task-protocol {mode} names {ref}, which is not the bound task folder {st['task']}; an "
+                     f"approval for {tid} records only in {tid}.")
+            how = bind_ask(tid, ref or "<task>", "<session id>") if mode == "--bind" else \
+                register_ask(tid, st["task"] or "<task>", None if qid is None else qid or "<Qn>")
+            deny(f"R02 {move_key(mode, qid)[0].lower()}", f"task-protocol {mode} writes gate.json"
+                 f"{' and the bind index' if mode == '--bind' else ''}, and the owner approves it. To run it, {how}.")
         flags = sorted(a for a in rest if a.startswith("-"))
         task = st["task"] or "<task>"
         # Any redirect, pipe, list or substitution is refused on the raw text, so 2>&1 is caught with no file target.
@@ -880,61 +902,30 @@ def judge_bash(cmd, cwd, st, transcript):
         modes = [m for m in ("--question", "--measured") if m in argv]
         if modes and (len(modes) > 1 or not alone or not own(modes[0]) or flags not in (
                 [modes[0]], sorted([modes[0], {"--question": "--owner", "--measured": "--pointer"}[modes[0]]]))):
-            deny("R03 question register", f"a bound session runs, as {how}, either `{PROTOCOLO} --question {task} \"<text>\" "
-                 f"--owner claude|user` or `{PROTOCOLO} --measured {task} <Qn> \"<result>\" --pointer <file in the task>`.")
-        for mode in ("--phase", "--validate-context", "--qa"):
+            deny("R03 question register", f"a bound session runs, as {how}, either `{TASK_PROTOCOL} --question {task} \"<text>\" "
+                 f"--owner claude|user` or `{TASK_PROTOCOL} --measured {task} <Qn> \"<result>\" --pointer <file in the task>`.")
+        for mode in ("--phase", "--validate-context"):
             if mode not in argv:
                 continue
             arg = "" if mode == "--validate-context" else (rest[rest.index(mode) + 2:][:1] or [""])[0]
-            result = (rest[rest.index(mode) + 3:][:1] or [""])[0] if mode == "--qa" else None
-            header, word, _ = move_key(mode, arg)
-            tid = st["gate"]["task_id"] if not st["error"] else "<task id>"
-            form = [mode] if mode != "--qa" else [mode, "--pointer"]
-            if alone and own(mode) and flags in ([mode], sorted(form)) and (mode != "--qa" or arg in REVIEW) and \
-                    not st["error"] and move_approval(transcript, tid, mode, arg, st["gate"].get("approvals") or [], result):
+            # The owner approves only the freeze and the moves into execution and closed; a target the gate cannot read is
+            # still gated, and so is any move of a broken binding.
+            if mode == "--phase" and arg in ORDER and arg not in ("execution", "closed") and not st["error"]:
                 continue
-            qa = mode == "--qa"
-            ask = (f"Ask him with AskUserQuestion: one question with header `{header}`, whose text names `{tid}` and "
-                   f"`{word or ('<item>' if qa else '<target>')}`"
-                   + (f" and the result, `{result if result in ('pass', 'fail') else 'pass` or `fail'}`, the one the "
-                      "command carries" if qa else "")
-                   + f", with an option labelled `{PAIRS[header]}`. The text names the task id and one "
-                   + ("item and one result (never both pass and fail)" if qa else "target") + " as separate words, with "
-                   f"no other {'review item' if qa else 'phase'} named. Once he chooses {PAIRS[header]}, run "
-                   f"`{PROTOCOLO} {mode} {task} "
-                   + (f"{word or '<item>'} {result if result in ('pass', 'fail') else 'pass|fail'} \"<text>\"" if qa else arg)
-                   + f"` as {how}.")
-            if mode != "--qa":
-                deny("R02 phase moves", f"protocolo {mode} changes gate.json, and only the owner approves it. {ask}")
-            # The qa-record hook's own protocolo --qa tests call runs inside the hook, so this deny never reaches it.
-            if arg not in REVIEW:
-                deny("R26 QA checklist", "protocolo --qa records an item of the close checklist, and a bound session does "
-                     "not record its own result. The tests item is the qa-record hook's, from the test run itself; report "
-                     "the result with its pointer, and the close runs the frozen done_when as the test.")
-            deny("R26 QA checklist", "protocolo --qa records a review item of the close checklist, and only the owner approves "
-                 f"its result. {ask}")
-    phase = None if st["error"] else st["gate"]["phase"]
-    for argv in argvs:
-        if os.path.basename(argv[0]) == "git":
-            sub, rest = git_sub(argv[1:])
-            what = branch_write(sub, rest) or ("push" if sub == "push" else None)
-            if what and phase != "execution":
-                deny("R02 phase gate", f"git {what}: a branch, a commit or a push runs only in phase execution; the task is in "
-                     f"{phase or 'an unreadable state'}. The owner moves it with `! {PROTOCOLO} --phase {st['task']} execution`.")
-        pub = publish(argv)
-        if pub and not approved(transcript, *pub):
-            act, tokens = pub
-            deny("R13 publish gate", f"`{act}` publishes, and the last AskUserQuestion answered since the owner's last prompt does "
-                 "not approve it. Run the pre-publish check (branch target, commit convention, review done, destination), then "
-                 f"ask the owner with AskUserQuestion: one question with header `Publish`, whose text names `{act}`"
-                 + "".join(f" and `{x}`" for x in tokens) + ", with an option labelled `Publish`; run it again once he "
-                 "chooses Publish.")
-    for path, raw, src in targets:
+            _, word, _ = move_key(mode, arg)
+            tid = st["gate"]["task_id"] if not st["error"] else "<task id>"
+            if not st["error"] and move_approval(transcript, tid, mode, arg, st["gate"].get("approvals") or []):
+                ref = (rest[rest.index(mode) + 1:][:1] or [""])[0]
+                if task_of(ref, cwd or st["task"]) == st["task"]:
+                    continue
+                deny("R02 own task", f"task-protocol {mode} names {ref or 'no task'}, which is not the bound task folder "
+                     f"{st['task']}; an approval for {tid} moves only {tid}.")
+            deny("R02 phase moves", f"task-protocol {mode} changes gate.json, and only the owner approves it. To run it, "
+                 f"{phase_ask(tid, task, word or '<target>')}.")
+    for path, src in targets:
         if not src:
-            check_path(path, raw, st, "This Bash command")
-        elif path is UNKNOWN:
-            check_path(path, raw, st, "This Bash command's hard link (ln without -s)")
-        else:
+            check_path(path, st, "This Bash command")
+        elif path is not UNKNOWN:
             one_writer(os.path.realpath(path), st, "This Bash command's hard link (ln without -s)")
 
 
@@ -951,7 +942,7 @@ def judge_ask(inp, st):
     mark = os.path.join(st["task"], ROUND_MARK)
     if os.path.lexists(mark):
         deny("R03 question rounds", f"{mark} says the last AskUserQuestion round was not recorded, so the round count is "
-             f"unknown. The owner records it with `! {PROTOCOLO} --round {st['task']}`, which also removes the mark.")
+             f"unknown. To record it, {register_ask(g['task_id'], st['task'])}, which also removes the mark.")
     rounds = g.get("rounds") or 0
     if rounds >= 2:
         deny("R03 question rounds", f"gate.json records rounds={rounds}; the cap is 2, so no third AskUserQuestion round. "
@@ -959,9 +950,9 @@ def judge_ask(inp, st):
     for q in g.get("questions") or []:
         if q.get("owner") == "claude" and q.get("status") == "open":
             deny("R03 research before questions", f"{q.get('id')} is measurable and still open: {q.get('q')} Measure it first, write the "
-                 f"measurement to a file in the task, and close it with `{PROTOCOLO} --measured {st['task']} {q.get('id')} "
-                 f"\"<result>\" --pointer <that file>`; the owner can also record it with "
-                 f"`! {PROTOCOLO} --answer {st['task']} {q.get('id')} \"<answer>\"`.")
+                 f"measurement to a file in the task, and close it with `{TASK_PROTOCOL} --measured {st['task']} {q.get('id')} "
+                 f"\"<result>\" --pointer <that file>`; to record the owner's own answer instead, "
+                 f"{register_ask(g['task_id'], st['task'], q.get('id'))}.")
 
 
 def state(sid):
@@ -975,7 +966,7 @@ def state(sid):
     except FileNotFoundError:
         return None
     st = {"bind": os.path.realpath(bind), "task": None, "gate": None, "error": None}
-    fix = f"The owner re-binds with `! {PROTOCOLO} --bind <task> --session {sid}`, or removes {idx} to unbind."
+    fix = f"To re-bind, {bind_ask('<task id>', '<task>', sid)}; or the owner removes {idx} to unbind."
     if not raw or not os.path.isdir(raw):
         st["error"] = f"The bind index {idx} names no task folder ({raw or 'empty'}). {fix}"
         return st
@@ -983,7 +974,7 @@ def state(sid):
     gp = os.path.join(st["task"], "gate.json")
     try:
         g = json.load(open(gp, encoding="utf-8"))
-        if not isinstance(g, dict) or g.get("phase") not in WRITE:
+        if not isinstance(g, dict) or g.get("phase") not in ORDER:
             raise ValueError(f"phase {g.get('phase') if isinstance(g, dict) else '?'!r} is not one of {', '.join(ORDER)}")
     except (OSError, ValueError) as e:
         st["error"] = f"{gp} is unreadable ({type(e).__name__}: {e}). {fix}"
@@ -999,16 +990,17 @@ def main():
     ev = json.loads(sys.stdin.read() or "null")
     if not isinstance(ev, dict):
         deny("gate input", "the hook received no JSON object, so the call was not judged.")
+    tool, inp = ev.get("tool_name"), ev.get("tool_input") or {}
+    if tool == "Bash" and OWNER_HINT.search(inp.get("command") or ""):
+        judge_owner(inp.get("command") or "", ev.get("cwd"), ev.get("transcript_path") or "")
     st = state(ev.get("session_id"))
     if st is None:
         return
-    st["home"] = claude_home(ev.get("transcript_path"))
-    tool, inp = ev.get("tool_name"), ev.get("tool_input") or {}
     if tool == "Bash":
         judge_bash(inp.get("command") or "", ev.get("cwd"), st, ev.get("transcript_path") or "")
     elif tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         path = inp.get("file_path") or inp.get("notebook_path") or ""
-        check_path(path if os.path.isabs(path) else os.path.join(ev.get("cwd") or "/", path), path, st, tool)
+        check_path(path if os.path.isabs(path) else os.path.join(ev.get("cwd") or "/", path), st, tool)
     elif tool == "AskUserQuestion":
         judge_ask(inp, st)
 

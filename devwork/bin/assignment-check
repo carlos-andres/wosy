@@ -1,0 +1,245 @@
+#!/opt/homebrew/bin/python3
+"""assignment-check: does a plan meet the four criteria of an assignment?
+
+usage: assignment-check <task-folder | plan.md | plan.yml>
+Prints "criterion N<TAB>PASS|FAIL<TAB>detail" for N=1..4. Exit 0 only when all four pass.
+The work area: the umbrella, Source, the corporate home, /tmp. Relative or aliased paths count as
+the work area. The protocol route /Users/you/.devwork/_schema and /Users/you/.devwork/bin is readable
+from the work area. yq stays the YAML reader and plan-graph the graph check; the jq programs of the
+shell version are evaluated here with jq 1.8 semantics, error lines included.
+"""
+import decimal
+import json
+import locale
+import os
+import re
+import subprocess
+import sys
+
+PG = "/Users/you/work/umbrella/.devwork/bin/plan-graph"
+EARTH = re.compile(r"^(/Users/you/work/umbrella|/Users/you/work/source|/Users/you/\.claude-work|/tmp)(/|$)")
+ROUTE = re.compile(r"^/Users/you/\.devwork/(_schema|bin)(/|$)")
+ABS = re.compile(r"""(~|/)(Users|Volumes|tmp|private|opt|etc|var)/[^ "';|)&>]*""")
+DEC = json.JSONDecoder(parse_float=decimal.Decimal, parse_int=decimal.Decimal)
+failed = False
+
+
+def put(stream, s):
+    stream.buffer.write(s if isinstance(s, bytes) else s.encode("utf-8", "surrogateescape"))
+    stream.flush()
+
+
+def block(out, err=""):
+    put(sys.stdout, out)
+    put(sys.stderr, err)
+    sys.exit(1)
+
+
+def out(n, verdict, detail):
+    put(sys.stdout, f"criterion {n}\t{verdict}\t{detail}\n")
+
+
+def fail(n, detail):
+    global failed
+    failed = True
+    out(n, "FAIL", detail)
+
+
+class JqError(Exception):
+    pass
+
+
+def kind(v):
+    if v is None:
+        return b"null"
+    if isinstance(v, bool):
+        return b"boolean"
+    return {decimal.Decimal: b"number", str: b"string", list: b"array"}.get(type(v), b"object")
+
+
+def dump(v, indent=False, lvl=0):
+    if v is None or isinstance(v, bool):
+        return {None: "null", True: "true", False: "false"}[v]
+    if isinstance(v, decimal.Decimal):
+        return str(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False).replace("\x7f", "\\u007f")
+    pairs = [("", x) for x in v] if isinstance(v, list) else [(dump(k) + (": " if indent else ":"), x) for k, x in v.items()]
+    o, c = "[]" if isinstance(v, list) else "{}"
+    if not pairs:
+        return o + c
+    parts = [k + dump(x, indent, lvl + 1) for k, x in pairs]
+    if not indent:
+        return o + ",".join(parts) + c
+    pad = "\n" + "  " * (lvl + 1)
+    return o + pad + ("," + pad).join(parts) + "\n" + "  " * lvl + c
+
+
+def trunc(v):
+    b = dump(v).encode("utf-8", "surrogateescape")
+    if len(b) <= 29:
+        return b
+    close = b'"' if isinstance(v, str) else b"]" if isinstance(v, list) else b"}" if isinstance(v, dict) else b""
+    return b[:26 - len(close)].decode("utf-8", "ignore").encode() + b"..." + close
+
+
+def each(v):
+    if isinstance(v, list):
+        return v
+    if isinstance(v, dict):
+        return list(v.values())
+    raise JqError(b"Cannot iterate over %s (%s)" % (kind(v), trunc(v)))
+
+
+def get(v, key):
+    if v is None or isinstance(v, dict):
+        return None if v is None else v.get(key)
+    raise JqError(b"Cannot index %s with string (%s)" % (kind(v), trunc(key)))
+
+
+def alt(v, default):
+    return default if v is None or v is False else v
+
+
+def join(xs):
+    acc = None
+    for x in xs:
+        acc = "" if acc is None else acc + ","
+        if isinstance(x, (bool, decimal.Decimal)):
+            x = dump(x)
+        elif x is not None and not isinstance(x, str):
+            raise JqError(b"string (%s) and %s (%s) cannot be added" % (trunc(acc), kind(x), trunc(x)))
+        acc += x or ""
+    return acc or ""
+
+
+def length(v):
+    if isinstance(v, bool):
+        raise JqError(b"boolean (%s) has no length" % trunc(v))
+    if isinstance(v, decimal.Decimal):
+        yield str(abs(v))
+    else:
+        yield str(len(v or ""))
+
+
+def missing_ids(g):
+    yield join([get(e, "id") for e in each(g) if alt(get(e, "done_when"), "") == "" or alt(get(e, "proof_cmd"), "") == ""])
+
+
+def touches_scope(g):
+    for e in each(g):
+        yield from each(alt(get(e, "touches"), []))
+        yield alt(get(e, "scope"), "")
+
+
+def proof_cmds(g):
+    found = False
+    for e in each(g):
+        p = get(e, "proof_cmd")
+        if alt(p, None) is not None:
+            found = True
+            yield p
+    if not found:
+        yield ""
+
+
+def reasoning_ids(g):
+    yield join([get(e, "id") for e in each(g) if get(e, "kind") in ("research", "synthesize")])
+
+
+def untyped_count(g):
+    yield str(len([get(e, "id") for e in each(g) if get(e, "kind") is None]))
+
+
+def jq(prog, graph):
+    """Run prog on each JSON value of graph as `jq -r prog <<<"$graph"` inside $(...)."""
+    text, i, res = graph + "\n", 0, []
+    while True:
+        while i < len(text) and text[i] in " \t\r\n":
+            i += 1
+        if i >= len(text):
+            return "".join(res).rstrip("\n")
+        v, i = DEC.raw_decode(text, i)
+        try:
+            for x in prog(v):
+                res.append((x if isinstance(x, str) else dump(x, True)) + "\n")
+        except JqError as e:
+            put(sys.stderr, b"jq: error (at <stdin>:%d): %s\n" % (text.count("\n", 0, i) + 1, e.args[0]))
+
+
+def outside(text, *allowed):
+    text = re.sub(r"(?<![\w.~/-])~/", "/Users/you/", text)
+    found = {"/Users/you" + m[1:] if m[0] == "~" else m for line in text.split("\n") for m in (x.group() for x in ABS.finditer(line))}
+    return ",".join(sorted((p for p in found if not any(r.match(p) for r in allowed)), key=locale.strxfrm))
+
+
+def main():
+    try:
+        locale.setlocale(locale.LC_COLLATE, "")
+    except locale.Error:
+        pass
+    me = sys.argv[0]
+    t = sys.argv[1] if len(sys.argv) > 1 else ""
+    if not t:
+        block("", f"{me}: line 13: 1: usage: assignment-check <task-folder|plan.md|plan.yml>\n")
+    plan = t
+    if os.path.isdir(t):
+        plan = next((f"{t}/{f}" for f in ("plan.md", "plan.yml") if os.path.isfile(f"{t}/{f}")), "")
+    if not plan or not os.path.isfile(plan):
+        block("".join(f"criterion {n}\tFAIL\tno plan.md or plan.yml in {t}\n" for n in range(1, 5)))
+
+    if plan.endswith(".md"):
+        # The first block only, with the FENCE of plan-graph, so both judge the same graph.
+        m = re.search(rb"^```yaml graph\n(.*?)^```", open(plan, "rb").read().replace(b"\r\n", b"\n").replace(b"\r", b"\n"), re.S | re.M)
+        r = subprocess.run(["yq", "-o=json", ".tasks"], input=m.group(1) if m else b"", stdout=subprocess.PIPE)
+    else:
+        r = subprocess.run(["yq", "-o=json", ".tasks", plan], stdout=subprocess.PIPE)
+    graph = r.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+    kinds = jq(lambda g: [kind(g).decode()], graph).replace("\n", ",")
+    cause = f"yq exited {r.returncode}" if r.returncode else "" if set(kinds.split(",")) == {"array"} else f"tasks is {kinds or 'empty'}, not a list"
+
+    missing = jq(missing_ids, graph)
+    count = jq(length, graph)
+    try:
+        pg_ok = subprocess.run([PG, plan], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        pg_ok = False
+    if pg_ok and not missing and not cause and re.fullmatch(r"[0-9]+", count):
+        out(1, "PASS", f"plan-graph ok, {count} nodes with done_when and proof_cmd")
+    elif pg_ok and not missing:
+        fail(1, f"no node count from the tasks: {cause or repr(count)}")
+    else:
+        fail(1, f"plan-graph or nodes missing done_when/proof_cmd: {missing or 'plan-graph failed'}")
+
+    bad = outside(jq(touches_scope, graph), EARTH)
+    if cause:
+        fail(2, f"cannot read the tasks: {cause}")
+    elif bad:
+        fail(2, f"outside the work area: {bad}")
+    else:
+        out(2, "PASS", "all touches and scope paths in the work area")
+
+    bad = outside(jq(proof_cmds, graph), EARTH, ROUTE)
+    if cause:
+        fail(3, f"cannot read the tasks: {cause}")
+    elif bad:
+        fail(3, f"outside the work area: {bad}")
+    else:
+        out(3, "PASS", "all proof_cmd paths in the work area or the protocol route")
+
+    think = jq(reasoning_ids, graph)
+    untyped = jq(untyped_count, graph)
+    if not think and not re.fullmatch(r"[0-9]+", untyped):
+        put(sys.stderr, f"{me}: line 57: [: {untyped}: integer expected\n")
+    if cause:
+        fail(4, f"cannot read the tasks: {cause}")
+    elif think:
+        fail(4, f"reasoning nodes: {think}")
+    elif re.fullmatch(r"[0-9]+", untyped) and int(untyped) > 0:
+        fail(4, f"{untyped} nodes carry no kind, so the check cannot tell")
+    else:
+        out(4, "PASS", "no research or synthesize node")
+    sys.exit(1 if failed else 0)
+
+
+main()

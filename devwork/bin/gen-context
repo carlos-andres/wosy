@@ -18,9 +18,10 @@ Sources, field by field (decision-badge-contract-20260925.md section 6c.3):
   done_when                    pallet.verify.expect, the datum the term resolves to
   ledger                       <root>/logbook.jsonl
   source_ref                   brain pallet <term>; record <task_id>
-  para                         --para, human
+  purpose                      --purpose, human
+  state, where_we_are, next_step, waiting_on   the gate.json beside --keep (else in root) wins over both (R18)
 
-Usage: gen-context <task_id> --term <term> [--para "<texto>"] [--keep <context.md>] [--store <db>]  -> stdout
+Usage: gen-context <task_id> --term <term> [--purpose "<text>"] [--keep <context.md>] [--store <db>]  -> stdout
 Exit 1 with empty stdout when the term or the task does not resolve.
 """
 import argparse, datetime, json, os, sqlite3, subprocess, sys
@@ -30,7 +31,7 @@ UMB = "/Users/you/work/umbrella"
 
 BEGIN, END = "<!-- gen-context:begin, generated from brain pallet; edits here are overwritten -->", "<!-- gen-context:end -->"
 ap = argparse.ArgumentParser()
-ap.add_argument("task_id"); ap.add_argument("--term", required=True); ap.add_argument("--para", default="")
+ap.add_argument("task_id"); ap.add_argument("--term", required=True); ap.add_argument("--purpose", default="")
 ap.add_argument("--keep"); ap.add_argument("--store", default=f"{UMB}/.devwork/brain.db")
 a = ap.parse_args()
 prose, kept = None, {}
@@ -38,11 +39,11 @@ if a.keep:
     kept = json.loads(subprocess.run(["yq", "--front-matter=extract", "-o=json", ".", a.keep], capture_output=True, text=True).stdout or "{}")
     old = open(a.keep, encoding="utf-8").read()
     body = (old.split("\n---\n", 1) + [""])[1] if old.startswith("---") else old
-    a.para = a.para if a.para.strip() else str(kept.get("para") or "")
+    a.purpose = a.purpose if a.purpose.strip() else str(kept.get("purpose") or "")
     if BEGIN in body and END in body:
         body = body[:body.index(BEGIN)] + body[body.index(END) + len(END):]
     prose = body.strip("\n")
-if not a.para.strip():
+if not a.purpose.strip():
     sys.exit(1)
 
 p = subprocess.run(["brain", "pallet", a.term], cwd=UMB, capture_output=True, text=True)
@@ -75,7 +76,7 @@ badge = {
     "project_id": pal["project"],
     "ticket_ref": ", ".join(tickets) if tickets else None,
     "root": root,
-    "para": a.para.strip(),
+    "purpose": a.purpose.strip(),
     "state": status if status in STATES else "open",
     "where_we_are": one_line(pal["brief"]["en_que_nos_quedamos"]),
     "next_step": value(pal["brief"]["que_sigue"]),
@@ -103,6 +104,9 @@ if w and w[0] and os.path.exists(f"{w[0]}/master.md"):
 for k, v in kept.items():
     if k not in ("updated", "source_ref") and v not in (None, ""):
         badge[k] = v
+home = os.path.dirname(os.path.abspath(a.keep)) if a.keep else root
+gate = json.load(open(f"{home}/gate.json", encoding="utf-8")) if home and os.path.isfile(f"{home}/gate.json") else {}
+badge |= {k: gate[k] for k in ("state", "where_we_are", "next_step", "waiting_on") if k in gate}
 print("---")
 print(f"# yaml-language-server: $schema=/Users/you/.devwork/_schema/task-doc.schema.json")
 for k, v in badge.items():

@@ -1,37 +1,269 @@
-#!/usr/bin/env bash
-# ctx — context use of a Claude session, as the statusline measured it.
-# usage: ctx [<session-id>]   the session of the newest transcript for this cwd, else the newest state file
-#        ctx --selftest       fixtures in a temp dir; exit 0 when every case passes
-#        ctx -h               this help
-# Reads <home>/state/context-window-<sid> ("<used> <window size>"), which the statusline of both
-# homes writes. The window size comes from Claude Code itself, so a 1M session prints /1000k.
-set -u
-STATE=${CTX_STATE_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/state}
-PROJ=${CTX_PROJECTS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects}
-CWD=${CTX_CWD:-$(pwd)}
+#!/opt/homebrew/bin/python3
+"""ctx: context use of a Claude session, as the statusline measured it (`ctx -h`)."""
+import ctypes
+import functools
+import locale
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import shutil
 
-case "${1:-}" in
-  -h) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  --selftest)
-    t=$(mktemp -d); trap 'rm -rf "$t"' EXIT; fail=0
-    mkdir -p "$t/state" "$t/proj/-w"
-    echo "352244 1000000" > "$t/state/context-window-aaa"
-    echo "50000 200000" > "$t/state/context-window-bbb"; touch "$t/proj/-w/bbb.jsonl"
-    run() { CTX_STATE_DIR=$t/state CTX_PROJECTS_DIR=$t/proj CTX_CWD=/w "$0" "$@" 2>&1; }
-    c() { if [[ $2 == *"$3"* ]]; then echo "[OK] $1"; else echo "[FAIL] $1: got '$2'"; fail=1; fi; }
-    c "explicit sid, 1M window" "$(run aaa)" "352k/1000k (35%)"
-    c "sid from the newest transcript of the cwd" "$(run)" "50k/200k (25%)"
-    c "unknown sid fails" "$(run zzz; echo "exit=$?")" "exit=1"
-    exit $fail ;;
-esac
+HELP = """ctx — context use of a Claude session, as the statusline measured it.
+usage: ctx [<session-id>]   the session of the newest transcript for this cwd, else the newest state file
+       ctx --selftest       fixtures in a temp dir; exit 0 when every case passes
+       ctx -h               this help
+Reads <home>/state/context-window-<sid> ("<used> <window size>"), which the statusline of both
+homes writes. The window size comes from Claude Code itself, so a 1M session prints /1000k.
+"""
+ME = sys.argv[0]
+PREFIX = "context-window-"
+CATS = {"LC_COLLATE": locale.LC_COLLATE, "LC_CTYPE": locale.LC_CTYPE, "LC_MESSAGES": locale.LC_MESSAGES,
+        "LC_MONETARY": locale.LC_MONETARY, "LC_NUMERIC": locale.LC_NUMERIC, "LC_TIME": locale.LC_TIME}
 
-sid=${1:-}
-if [ -z "$sid" ]; then
-  d="$PROJ/$(printf '%s' "$CWD" | sed 's/[^a-zA-Z0-9]/-/g')"
-  j=$(/bin/ls -t "$d"/*.jsonl 2>/dev/null | head -1)
-  [ -n "$j" ] && sid=$(basename "$j" .jsonl)
-  [ -n "$sid" ] && [ -f "$STATE/context-window-$sid" ] || sid=$(/bin/ls -t "$STATE" 2>/dev/null | sed -n 's/^context-window-//p' | head -1)
-fi
-f="$STATE/context-window-$sid"
-read -r used size < "$f" 2>/dev/null && [[ $used =~ ^[0-9]+$ && $size =~ ^[1-9][0-9]*$ ]] || { echo "ctx: no state for session '$sid' in $STATE" >&2; exit 1; }
-printf '%dk/%dk (%d%%) session=%s\n' $((used / 1000)) $((size / 1000)) $((used * 100 / size)) "$sid"
+
+def env(name):
+    return os.environ.get(name) or ""
+
+
+def write(stream, text):
+    stream.buffer.write(os.fsencode(text))
+    stream.flush()
+
+
+def fail(msg):
+    write(sys.stderr, msg + "\n")
+    sys.exit(1)
+
+
+def bash_locale_warning():
+    value = env("LC_ALL")
+    if not value:
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.setlocale.restype = ctypes.c_char_p
+    if libc.setlocale(locale.LC_ALL, os.fsencode(value)) is None:
+        write(sys.stderr, f"/opt/homebrew/bin/bash: warning: setlocale: LC_ALL: cannot change locale ({value}): {os.strerror(ctypes.get_errno())}\n")
+
+
+def text_tool_locale():
+    """What setlocale(LC_ALL, "") gives sed and ls: "utf8", "c" or "other" (a single-byte locale)."""
+    ctype = env("LC_CTYPE")
+    if ctype == "C.UTF-8" and not env("LC_ALL"):  # python's PEP 538 coercion writes this when the caller's locale is C
+        ctype = ""
+    try:
+        for name, cat in CATS.items():
+            locale.setlocale(cat, env("LC_ALL") or (ctype if name == "LC_CTYPE" else env(name)) or env("LANG") or "C")
+    except locale.Error:
+        locale.setlocale(locale.LC_ALL, "C")
+        return "c"
+    if locale.nl_langinfo(locale.CODESET) == "UTF-8":
+        return "utf8"
+    return "c" if locale.setlocale(locale.LC_COLLATE) in ("C", "POSIX") else "other"
+
+
+def config_path(var, sub, line):
+    if env(var):
+        return env(var)
+    if env("CLAUDE_CONFIG_DIR"):
+        return f"{env('CLAUDE_CONFIG_DIR')}/{sub}"
+    if "HOME" not in os.environ:
+        write(sys.stderr, f"{ME}: line {line}: HOME: unbound variable\n")
+        sys.exit(1)
+    return f"{os.environ['HOME']}/.claude/{sub}"
+
+
+def shell_pwd():
+    """bash keeps an inherited absolute PWD that names this folder, cleaned up textually."""
+    p = os.environ.get("PWD", "")
+    try:
+        if p.startswith("/") and os.path.samefile(p, ".") and os.path.exists(os.path.normpath(p)):
+            return os.path.normpath(p)
+    except OSError:
+        pass
+    return os.getcwd()
+
+
+def folder_name(cwd, mode):
+    """sed 's/[^a-zA-Z0-9]/-/g' line by line, then the shell drops the trailing newlines."""
+    if mode == "utf8":
+        out = []
+        for line in cwd.split("\n"):
+            if any(0xDC80 <= ord(ch) <= 0xDCFF for ch in line):
+                write(sys.stderr, "sed: RE error: illegal byte sequence\n")
+                break
+            out.append(re.sub(r"[^a-zA-Z0-9]", "-", line))
+        return "\n".join(out).rstrip("\n")
+    in_range = lambda c: any(locale.strcoll(lo, c) <= 0 <= locale.strcoll(c, hi) for lo, hi in (("a", "z"), ("A", "Z"), ("0", "9")))
+    keep = (lambda c: c.isascii() and c.isalnum()) if mode == "c" else in_range
+    raw = os.fsencode(cwd)
+    return os.fsdecode(bytes(b if b == 10 or keep(chr(b)) else 45 for b in raw)).rstrip("\n")
+
+
+def newest_first(pairs):
+    """BSD ls -t: newest mtime first, a tie in the collation order of the name."""
+    pairs = sorted(pairs, key=functools.cmp_to_key(lambda a, b: locale.strcoll(a[0], b[0])))
+    return [name for name, _ in sorted(pairs, key=lambda p: p[1], reverse=True)]
+
+
+def stat_operand(path):
+    for fn in (os.stat, os.lstat):
+        try:
+            return fn(path)
+        except OSError:
+            pass
+    return None
+
+
+def listing(d):
+    try:
+        names = [n for n in os.listdir(d) if not n.startswith(".")]
+    except OSError:
+        return []
+    pairs = []
+    for n in names:
+        try:
+            pairs.append((n, os.lstat(os.path.join(d, n)).st_mtime_ns))
+        except OSError:
+            pass
+    return newest_first(pairs)
+
+
+def first_transcript(d):
+    """The first line of `ls -t "$d"/*.jsonl`."""
+    try:
+        ops = [f"{d}/{n}" for n in os.listdir(d) if n.endswith(".jsonl") and not n.startswith(".")]
+    except OSError:
+        return ""
+    files, dirs = [], []
+    for p in ops:
+        st = stat_operand(p)
+        if st:
+            (dirs if stat.S_ISDIR(st.st_mode) else files).append((p, st.st_mtime_ns))
+    if files:
+        first = newest_first(files)[0]
+    elif len(dirs) == 1 and len(ops) == 1:
+        first = (listing(dirs[0][0]) or [""])[0]
+    elif dirs:
+        first = newest_first(dirs)[0] + ":"
+    else:
+        first = ""
+    return first.split("\n")[0]
+
+
+def newest_state(state):
+    """`ls -t "$STATE" | sed -n 's/^context-window-//p' | head -1`."""
+    st = stat_operand(state)
+    if not st:
+        return ""
+    lines = listing(state) if stat.S_ISDIR(st.st_mode) else [state]
+    return next((l[len(PREFIX):] for l in "\n".join(lines).split("\n") if l.startswith(PREFIX)), "")
+
+
+def read_state(f):
+    """bash `read -r used size < f`: None when the open fails, the read fails or no newline ends the line."""
+    try:
+        fd = os.open(f, os.O_RDONLY)
+    except OSError as e:
+        write(sys.stderr, f"{ME}: line 36: {f}: {os.strerror(e.errno)}\n")
+        return None
+    data = b""
+    try:
+        while b"\n" not in data:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return None
+            data += chunk
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    line = os.fsdecode(data.split(b"\n", 1)[0].replace(b"\0", b""))
+    return re.fullmatch(r"[ \t]*([^ \t]*)[ \t]*(.*?)[ \t]*", line, re.S).groups()
+
+
+def wrap(n):
+    return (n + (1 << 63)) % (1 << 64) - (1 << 63)
+
+
+def number(s):
+    """A bash arithmetic constant: a leading 0 means octal, and 64-bit overflow wraps."""
+    base, value = (8 if s[0] == "0" else 10), 0
+    for ch in s:
+        if int(ch) >= base:
+            fail(f'{ME}: line 37: {s}: value too great for base (error token is "{s}")')
+        value = wrap(value * base + int(ch))
+    return value
+
+
+def divide(a, b):
+    q = abs(a) // abs(b)
+    return wrap(q if (a < 0) == (b < 0) else -q)
+
+
+def selftest():
+    t = tempfile.mkdtemp(prefix="tmp.")
+    bad = 0
+    try:
+        os.makedirs(f"{t}/state")
+        os.makedirs(f"{t}/proj/-w")
+        with open(f"{t}/state/context-window-aaa", "w") as f:
+            f.write("352244 1000000\n")
+        with open(f"{t}/state/context-window-bbb", "w") as f:
+            f.write("50000 200000\n")
+        open(f"{t}/proj/-w/bbb.jsonl", "w").close()
+
+        def run(*args):
+            r = subprocess.run([sys.executable, ME, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               env={**os.environ, "CTX_STATE_DIR": f"{t}/state", "CTX_PROJECTS_DIR": f"{t}/proj", "CTX_CWD": "/w"})
+            return os.fsdecode(r.stdout), r.returncode
+
+        checks = [("explicit sid, 1M window", run("aaa")[0], "352k/1000k (35%)"),
+                  ("sid from the newest transcript of the cwd", run()[0], "50k/200k (25%)")]
+        out, rc = run("zzz")
+        checks.append(("unknown sid fails", out + f"exit={rc}", "exit=1"))
+        for name, got, want in checks:
+            got = got.rstrip("\n")
+            if want in got:
+                write(sys.stdout, f"[OK] {name}\n")
+            else:
+                write(sys.stdout, f"[FAIL] {name}: got '{got}'\n")
+                bad = 1
+    finally:
+        shutil.rmtree(t, ignore_errors=True)
+    return bad
+
+
+def main():
+    bash_locale_warning()
+    state = config_path("CTX_STATE_DIR", "state", 9)
+    proj = config_path("CTX_PROJECTS_DIR", "projects", 10)
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "-h":
+        write(sys.stdout, HELP)
+        sys.exit(0)
+    if arg == "--selftest":
+        sys.exit(selftest())
+
+    sid = arg
+    if not sid:
+        cwd = env("CTX_CWD") or shell_pwd().rstrip("\n")
+        j = first_transcript(f"{proj}/{folder_name(cwd, text_tool_locale())}")
+        if j:
+            base = j.rstrip("/").rsplit("/", 1)[-1]
+            sid = base[:-len(".jsonl")] if base.endswith(".jsonl") and base != ".jsonl" else base
+        if not (sid and os.path.isfile(f"{state}/{PREFIX}{sid}")):
+            sid = newest_state(state)
+    fields = read_state(f"{state}/{PREFIX}{sid}")
+    if not (fields and re.fullmatch(r"[0-9]+", fields[0]) and re.fullmatch(r"[1-9][0-9]*", fields[1])):
+        fail(f"ctx: no state for session '{sid}' in {state}")
+    used = number(fields[0])
+    size = number(fields[1])
+    if size == 0:
+        fail(f"{ME}: line 37: used * 100 / size: division by 0 (error token is \"size\")")
+    write(sys.stdout, f"{divide(used, 1000)}k/{divide(size, 1000)}k ({divide(wrap(used * 100), size)}%) session={sid}\n")
+
+
+main()

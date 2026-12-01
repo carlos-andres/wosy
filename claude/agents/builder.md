@@ -87,8 +87,8 @@ Defaults per shape, so you are never stuck writing them:
 - **Git is read-only.** No commit, no push, no branch, no PR. Draft the subject only:
   `<TICKET> <type>(<scope>): <imperative summary>`, one line, no body.
 - **You never run SQL at all, and never open a remote connection.** Emit the `.sql` FILE and
-  hand back the exact command line that runs it — the owner runs it and pastes
-  the result back. Tests and static analysis you do run yourself: those are local shims,
+  hand back the exact command line that runs it — the main session shows it to
+  the owner and runs it after his answer. Tests and static analysis you do run yourself: those are local shims,
   not data access.
 - **A safety control ends the attempt.** If a guard denies an edit or a command, do not
   retry it through `sed`, a heredoc or another shell. Report the denial and the safe form.

@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """anchor.py: the UserPromptSubmit hook of a task-bound session (harness v2 R04, R08; A4).
 
-A #<token> in the prompt runs `protocolo --load <token>` and injects it; when the token is a task, the session is first
-bound through `protocolo --bind`, so gate.json is written only by protocolo. Every prompt of a bound session gets one
+A #<token> in the prompt runs `task-protocol --load <token>` and injects it; when the token is a task, the session is first
+bound through `task-protocol --bind`, so gate.json is written only by task-protocol. Every prompt of a bound session gets one
 anchor line under 600 characters. An unbound session with no token gets nothing. It never blocks: every error exits 0
 with one line that names it. The binding lookup is gate.py's: <bind dir>/<session_id> names the task folder; the bind dir
 is $GATE_BIND_DIR, else $CLAUDE_CONFIG_DIR/state/bind, else state/bind of the home holding this file.
 
 Token: `#` at the start of the prompt or after whitespace or `(`, then a letter, then letters, digits, `-` or `_`, ending
 in a letter or digit, followed by whitespace, the end, or one of . , ; : ! ? ). Fenced and inline code is removed first.
-Only the first token counts. $ANCHOR_PROTOCOLO names the protocolo it calls.
+Only the first token counts. $ANCHOR_TASK_PROTOCOL names the task-protocol it calls.
 """
 import json, os, re, subprocess, sys, time
 
-PROTOCOLO = os.environ.get("ANCHOR_PROTOCOLO") or "/Users/you/.devwork/bin/protocolo"
+TASK_PROTOCOL = os.environ.get("ANCHOR_TASK_PROTOCOL") or os.environ.get("ANCHOR_PROTOCOLO") or "/Users/you/.devwork/bin/task-protocol"  # old name, kept for one cycle
 LINE_MAX, LOAD_BUDGET = 599, 45
 TOKEN = re.compile(r"(?<![^\s(])#([A-Za-z][A-Za-z0-9_-]*[A-Za-z0-9])(?=[\s.,;:!?)]|$)")
 CODE = re.compile(r"(```|~~~).*?(\1|\Z)|`[^`\n]*`", re.S)
@@ -98,30 +98,35 @@ def anchor_line(st):
     return head + goal + tail
 
 
-def protocolo(args, deadline):
-    return subprocess.run([sys.executable, "-B", PROTOCOLO, *args], capture_output=True, text=True,
+def task_protocol(args, deadline):
+    return subprocess.run([sys.executable, "-B", TASK_PROTOCOL, *args], capture_output=True, text=True,
                           timeout=max(1, deadline - time.monotonic()), env=os.environ | {"GATE_BIND_DIR": bind_dir()})
 
 
 def load(tok, sid):
     """The load output for the token; binds the session first when the token is a task that loads cleanly."""
     deadline = time.monotonic() + LOAD_BUDGET
-    r = protocolo(["--load", tok], deadline)
+    r = task_protocol(["--load", tok], deadline)
     if r.returncode == 3:
         return f"anchor: #{tok} resolved to no task and no world; nothing loaded"
     m = re.match(r"== load: task \S+ at (.+) ==$", (r.stdout.splitlines() or [""])[0])
     if r.returncode == 0 and m and sid and re.fullmatch(r"[A-Za-z0-9_-]+", sid):
-        b = protocolo(["--bind", m[1], "--session", sid], deadline)
+        b = task_protocol(["--bind", m[1], "--session", sid], deadline)
         if b.returncode != 0:
             return f"{r.stdout.rstrip()}\nanchor: the bind failed: {' '.join((b.stdout + b.stderr).split())[-300:]}"
-        r = protocolo(["--load", m[1]], deadline)
+        r = task_protocol(["--load", m[1]], deadline)
     out = (r.stdout + r.stderr).rstrip()
     if r.returncode == 0:
         return out
+    tid = os.path.basename(m[1]) if m else "<task id>"
     return (f"{out}\nanchor: the load of #{tok} stopped at a broken input (exit {r.returncode}); the session was not bound. "
             f"In this turn tell the owner which input is broken and offer the owner the port of the task: add to its context.md only "
             f"what the load says is missing, with no diff step and no backup copy, and ask him for any value no file gives. "
-            f"The owner then freezes it with `! {PROTOCOLO} --validate-context {m[1] if m else '<task folder>'}` and sends #{tok} again")
+            f"To freeze it, the session asks the owner one AskUserQuestion with one question: header `Phase`, a text that names "
+            f"the task id `{tid}` and the one word `validate-context`, and no other phase and no other task, for example "
+            f"`Freeze the context of {tid} (validate-context)?`, and exactly two options, `Move` (approve and freeze) and "
+            f"`Parked` (leave the context unfrozen); after `Move` it runs "
+            f"`{TASK_PROTOCOL} --validate-context {m[1] if m else '<task folder>'}` itself; then the owner sends #{tok} again")
 
 
 def main():

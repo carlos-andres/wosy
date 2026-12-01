@@ -12,8 +12,8 @@ ledger: ""
 created: ""
 ---
 
-<!-- One mission from HQ to the Obra (advisor-lab-20261013 FR-002). Shape of
-     TASK-15993/prompt-ws1.md. One question, one file. HQ writes it; the Obra runs it. -->
+<!-- One mission from the personal home to the work home. One question,
+     one file. The personal home writes it; the work home runs it. -->
 
 You are running workstream <WS> of task <TASK>. <access>. Answer ONE question and write ONE file.
 
@@ -34,4 +34,4 @@ WRITE exactly one file: <output>, in English, with these sections:
 Never print or copy secret values. Do not modify any file other than the output.
 
 RETURN: as the last action, run
-/Users/you/.devwork/bin/protocolo --event <ledger> verification "<WS>: <one-line answer>" --pointer <output>
+/Users/you/.devwork/bin/task-protocol --event <ledger> verification "<WS>: <one-line answer>" --pointer <output>

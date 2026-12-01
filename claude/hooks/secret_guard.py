@@ -826,6 +826,9 @@ INLINE_FLAGS = {"-c", "-e", "-r", "-E", "--eval", "-p", "-pe", "-ne", "-lane", "
 BARE_CHAR_RE = re.compile(r"[A-Za-z0-9_./:@%+,=-]")
 PROSE_VERBS = {"echo", "printf"}
 LEDGER_FLAGS = {"--event", "--qa"}
+# By the bare name or the hub path only: any other path may be a fake built earlier in the same chain.
+LEDGER_HEADS = {"task-protocol", "protocolo", "/Users/you/.devwork/bin/task-protocol",
+                "/Users/you/.devwork/bin/protocolo"}  # old name, kept for one cycle
 # rtk's hook rewrites a bare find to `rtk find` before this guard runs.
 FIND_HEADS = (["find"], ["/usr/bin/find"], ["rtk", "find"])
 FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-files0-from"}
@@ -914,10 +917,28 @@ def exempt_prose(cmd: str, cwd: str):
     if verb in PROSE_VERBS:
         if verb == "printf" and any(v.startswith("-v") for v in rest):
             return None
-    elif not (verb.rsplit("/", 1)[-1] == "protocolo" and rest[:1] and rest[0] in LEDGER_FLAGS):
+    elif not (verb in LEDGER_HEADS and rest[:1] and rest[0] in LEDGER_FLAGS):
         return None
     return " ".join("''" if q and len(v.split()) >= 3 and not os.path.exists(resolve(v, cwd)) else raw
                     for raw, v, q in words)
+
+
+def exempt_event_segment(seg: str, cwd: str):
+    """seg with each quoted sentence blanked when it is one task-protocol --event call; else None.
+
+    Judged per segment: the event call may send stderr to stdout, feed a pipe or sit in a chain, and every other
+    segment keeps the full check. echo, printf and --qa stay exempt only as the whole command.
+    """
+    if "SUBSTITUTION" in seg:
+        return None  # lift_substitutions left this mark where the text held $(...) or a backtick
+    s = re.sub(r"\s+2>&1$", "", seg)
+    words = simple_words(s)
+    if not words or words[0][0] not in LEDGER_HEADS or len(words) < 2 \
+            or words[1][1] != "--event":
+        return None
+    if any(q and len(v.split()) >= 3 and not os.path.exists(resolve(v, cwd)) for i, (_, v, q) in enumerate(words) if i != 4):
+        return None  # only the event text may be blanked: the tool prints its ledger path, which a pipe can run
+    return exempt_prose(s, cwd)
 
 
 def find_names_only(cmd: str) -> bool:
@@ -1129,6 +1150,8 @@ def analyze_bash(cmd: str, cwd: str) -> Decision:
 
         if is_key_material(seg, cwd):
             prose = exempt_prose(cmd, cwd) if len(segs) == 1 else None
+            if prose is None:
+                prose = exempt_event_segment(seg, cwd)
             if prose is None or is_key_material(prose, cwd):
                 if verb not in KEY_OK_VERBS and not search_prints_no_content(verb, args, seg) \
                         and not (len(segs) == 1 and find_names_only(cmd)):
@@ -1417,10 +1440,24 @@ def evaluate(data: dict) -> Outcome:
                                        f"{CLASSIFIER_SRC} and needs model={row[1]} and effort={row[2]} "
                                        f"(got model={model or 'none'}, effort={effort or 'none'}). Other work "
                                        f"goes to its named agent: {named}.", tag)
+        elif kind in rows and model and model != rows[kind][1]:
+            return Outcome("deny", f"{kind} is the row \"{rows[kind][0]}\" of the Subagent classifier in "
+                                   f"{CLASSIFIER_SRC} and needs model={rows[kind][1]} or no model, and "
+                                   f"effort={rows[kind][2]} (got model={model}, effort={effort or 'none'}). "
+                                   f"Set model={rows[kind][1]} or drop the model.", tag)
         elif kind in rows and effort != rows[kind][2]:
             return Outcome("deny", f"{kind} is the row \"{rows[kind][0]}\" of the Subagent classifier in "
                                    f"{CLASSIFIER_SRC} and needs effort={rows[kind][2]} "
                                    f"(got {effort or 'none'}).", tag)
+        # A broken table names no agent, so an agent outside CLASSIFIER_AGENTS keeps passing then.
+        elif not problem and kind not in rows and not model:
+            models = ", ".join(sorted({m for _, m, _ in rows.values()}))
+            return Outcome("deny", f"{kind} has no row in the Subagent classifier in {CLASSIFIER_SRC}, so its "
+                                   f"dispatch must name its model: add model= one of {models}.", tag)
+        elif not problem and kind not in rows and model not in ("sonnet", "opus", "haiku", "fable"):
+            return Outcome("deny", f"{kind} has no row in the Subagent classifier in {CLASSIFIER_SRC}, so its "
+                                   f"model must be an alias (got model={model}): set model= one of sonnet, opus, "
+                                   "haiku, fable.", tag)
         return Outcome("allow")
 
     if tool == "Bash":
@@ -1877,12 +1914,13 @@ def self_test() -> int:
         # A quoted sentence that names key material reads nothing, and find with
         # no action prints names only, but only as the whole command. The controls keep the deny.
         bash_cases += [
-            ("ledger prose names key material", 'protocolo --event l.jsonl verification "the binary writes .claude.json in the home"', "allow"),
+            ("ledger prose names key material", 'task-protocol --event l.jsonl verification "the binary writes .claude.json in the home"', "allow"),
+            ("ledger prose through the old name", 'protocolo --event l.jsonl verification "the binary writes .claude.json in the home"', "allow"),  # old name, kept for one cycle
             ("echo a sentence naming a key", 'echo "do not print ~/.ssh/id_rsa from a hook"', "allow"),
             ("printf a sentence naming a key", "printf '%s\\n' \"do not print ~/.ssh/id_rsa from a hook\"", "allow"),
             ("find by key name pattern", "find . -name '*.pem' -o -name '*.key'", "allow"),
             ("rtk find by key name pattern", "rtk find . -name '*.pem'", "allow"),
-            ("CONTROL ledger prose behind a pipe", 'protocolo --event l.jsonl verification "the binary writes .claude.json in the home" | cut -c1-9', "deny"),
+            ("CONTROL ledger prose behind a pipe", 'task-protocol --qa l.jsonl verification "the binary writes .claude.json in the home" | cut -c1-9', "deny"),
             ("CONTROL printf -v holds the sentence", 'printf -v x "do not print ~/.ssh/id_rsa from a hook"', "deny"),
             ("CONTROL sentence redirected to a file", 'echo "do not print ~/.ssh/id_rsa from a hook" > /tmp/n', "deny"),
             ("CONTROL find piped to wc", "find . -name '*.pem' | wc -l", "deny"),
@@ -1908,6 +1946,26 @@ def self_test() -> int:
             ("CONTROL find -files0-from", "find -files0-from list.txt -name '*.pem'", "deny"),
             ("CONTROL find -fprint", "find . -name '*.pem' -fprint names.txt", "deny"),
             ("CONTROL find -fprint0", "find . -name '*.pem' -fprint0 names.txt", "deny"),
+        ]
+        # The event segment of a ledger write is judged on its own: a pipe, a chain or 2>&1 no longer voids the
+        # exemption. The controls keep every other segment and every opening shape denied.
+        LEDGER = 'task-protocol --event l.jsonl verification "the binary writes .claude.json in the home"'
+        bash_cases += [
+            ("ledger prose behind a pipe", LEDGER + " | cut -c1-9", "allow"),
+            ("ledger prose with 2>&1 and a pipe to tail", LEDGER + " 2>&1 | tail -1", "allow"),
+            ("ledger prose inside a chain", "cd /tmp && " + LEDGER + "; echo done", "allow"),
+            ("ledger prose through the old name in a pipe", "protocolo" + LEDGER[len("task-protocol"):] + " | tail -1", "allow"),
+            ("CONTROL ledger chain plus a segment opening a key", LEDGER + " 2>&1 | tail -1; cat ~/.ssh/id_rsa", "deny"),
+            ("CONTROL ledger text holding $( ) on the key", LEDGER.replace(".claude.json", "$(cat ~/.ssh/id_rsa)") + " | tail -1", "deny"),
+            ("CONTROL ledger text holding a backtick on the key", LEDGER.replace(".claude.json", "`cat ~/.ssh/id_rsa`") + " | tail -1", "deny"),
+            ("CONTROL ledger text naming the key beside $( )", LEDGER.replace("home", "home at $(date)") + " | tail -1", "deny"),
+            ("CONTROL ledger unquoted key path in a pipe", "task-protocol --event l.jsonl verification ~/.ssh/id_rsa | tail -1", "deny"),
+            ("CONTROL ledger output redirected into the key", LEDGER + " > ~/.ssh/id_rsa", "deny"),
+            ("CONTROL ledger stderr redirected into the key", LEDGER + " 2> ~/.ssh/id_rsa | tail -1", "deny"),
+            ("CONTROL echo with an --event word in a pipe", 'echo --event "the key ~/.ssh/id_rsa here" | xargs cat', "deny"),
+            ("CONTROL ledger quoted path naming the key piped to xargs", 'cd ~ && task-protocol --event "x .ssh/id_rsa y" verification "a b c" | xargs cat', "deny"),
+            ("CONTROL ledger single-quoted path with a newline piped to a shell", "task-protocol --event 'x\ncat ~/.ssh/id_rsa\ny' verification 'a b c' | tail -n +2 | sh", "deny"),
+            ("CONTROL ledger quoted pointer naming the key behind a pipe", 'task-protocol --event l.jsonl verification "a b c" --pointer "x ~/.ssh/id_rsa y" | xargs cat', "deny"),
         ]
         for name, cmd, want in bash_cases:
             if not env_ok and ".env" in cmd:
@@ -2031,6 +2089,30 @@ def self_test() -> int:
                 else:
                     check(f"CLASSIFIER table {state} denies builder high", (o.action, CLASSIFIER_SRC in o.message),
                           ("deny", True))
+            # A named model off the agent's row denies; an agent outside the table must name one. Each has a twin.
+            CLASSIFIER_SRC = os.path.join(tmp, "classifier-rows.tsv")
+            with open(CLASSIFIER_SRC, "w") as f:
+                f.write(good.replace("w\tscout\topus\thigh\n", "w\tscout\thaiku\tlow\n"))
+            for name, ti, want, says in [
+                ("builder with an off-row model denies", {"subagent_type": "builder", "model": "sonnet", "effort": "high"}, "deny", "Set model=opus or drop the model"),
+                ("scout with an off-row model denies", {"subagent_type": "scout", "model": "opus", "effort": "low"}, "deny", "Set model=haiku or drop the model"),
+                ("CONTROL builder with its row model allows", {"subagent_type": "builder", "model": "Opus", "effort": "high"}, "allow", ""),
+                ("CONTROL builder with no model allows", {"subagent_type": "builder", "effort": "high"}, "allow", ""),
+                ("CONTROL builder row model, off-row effort denies", {"subagent_type": "builder", "model": "opus", "effort": "low"}, "deny", "needs effort=high"),
+                ("Explore with no model denies", {"subagent_type": "Explore"}, "deny", "add model= one of haiku, opus"),
+                ("off-table agent, effort but no model denies", {"subagent_type": "claude-code-guide", "effort": "high"}, "deny", "add model="),
+                ("CONTROL Explore naming a model allows", {"subagent_type": "Explore", "model": "haiku"}, "allow", ""),
+                ("CONTROL off-table agent, model and any effort", {"subagent_type": "Plan", "model": "sonnet", "effort": "low"}, "allow", ""),
+                ("CONTROL general-purpose on its row allows", {"subagent_type": "general-purpose", "model": "opus", "effort": "high"}, "allow", ""),
+                ("CONTROL general-purpose off its row denies", {"subagent_type": "general-purpose", "model": "sonnet", "effort": "high"}, "deny", "needs model=opus"),
+                ("off-table agent with a nonsense model denies", {"subagent_type": "Explore", "model": "zzz-nonsense"}, "deny", "one of sonnet, opus, haiku, fable"),
+                ("fork with a nonsense model denies", {"subagent_type": "fork", "model": "zzz-nonsense"}, "deny", "one of sonnet, opus, haiku, fable"),
+                ("CONTROL off-table agent with the alias opus allows", {"subagent_type": "Explore", "model": "opus"}, "allow", ""),
+                ("CONTROL off-table agent with the alias fable allows", {"subagent_type": "Plan", "model": " Fable "}, "allow", ""),
+            ]:
+                o = tool("Agent", ti)
+                check(f"CLASSIFIER {name}", (o.action, "Subagent classifier" in o.message or not says, says in o.message),
+                      (want, True, True))
         finally:
             CLASSIFIER_SRC = saved_src
 

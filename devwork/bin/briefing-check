@@ -3,8 +3,8 @@
 
   briefing-check <next-session-prompt.md> [--logbook <jsonl>] [--store <db>]
 
-A claim is the description, each locked item and each paragraph of **Where we are** (old Spanish label **En qué quedamos**
-still read); verify, first_action and **What is next** are commands or plan, not state. C1: every claim cites a parenthesised logbook id, (logbook 318) or
+A claim is the description, each locked item and each paragraph of **Where we are**;
+verify, first_action and **What is next** are commands or plan, not state. C1: every claim cites a parenthesised logbook id, (logbook 318) or
 (318, 319), and every id it cites exists in the ledger beside the briefing. C2: no sentence of a claim sits 0.8
 inside a store row, and no claim writes a figure next to a store noun (the shape lives in verify.expect only).
 exit 0 when both hold, 1 otherwise.
@@ -25,7 +25,7 @@ fm = json.loads(subprocess.run(["yq", "--front-matter=extract", "-o=json", ".", 
 text = open(path, encoding="utf-8").read()
 body = text.split("\n---\n", 1)[1] if text.startswith("---") else text
 claims = [("description", fm.get("description") or "")] + [(f"locked[{i}]", x) for i, x in enumerate(fm.get("locked") or [])]
-state = re.search(r"\*\*(?:Where we are|En qu[ée] quedamos)\.?\*\*.*?(?=\n\*\*(?:What is next|Qu[ée] sigue)|\n## |\Z)", body, re.S)
+state = re.search(r"\*\*Where we are\.?\*\*.*?(?=\n\*\*What is next|\n## |\Z)", body, re.S)
 if state:
     claims += [(f"body[{i}]", p.strip()) for i, p in enumerate(re.split(r"\n\s*\n", state.group(0))) if p.strip()]
 
@@ -68,7 +68,7 @@ if os.path.isfile(schema):
     bad |= r.returncode != 0
     print(f"  [{'OK' if r.returncode == 0 else 'FAIL'}] S0 {os.path.basename(schema)}"
           + ("" if r.returncode == 0 else " " + " | ".join(l.strip() for l in r.stdout.splitlines() if "::" in l)[:300]))
-# S1: encuadre continuity marks what only the model can write; none may be left (factory logbook 152).
+# S1: task-frame continuity marks what only the model can write; none may be left.
 left = text.count("TODO(model)")
 bad |= left > 0
 print(f"  [{'OK' if not left else 'FAIL'}] S1 {left} TODO(model) left")

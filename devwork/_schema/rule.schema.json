@@ -2,14 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "rule.schema.json",
   "title": "devwork · .claude/rules/<topic>.md — one rule file, one topic. Claude Code strips this frontmatter before loading, so it costs no context.",
-  "description": "Ruled by the owner 2026-09-29, logbook 213.4: the runbook spine with kind rule. role is one line of prose, para is the only human field (145), additionalProperties false.",
+  "description": "Ruled by the owner 2026-09-29: the runbook spine with kind rule. role is one line of prose, purpose is the only human field, additionalProperties false.",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "kind",
     "role",
     "root",
-    "para",
+    "purpose",
     "created",
     "updated",
     "source_ref"
@@ -29,10 +29,10 @@
       "pattern": "^/",
       "description": "absolute path of the tree the runbook applies to"
     },
-    "para": {
+    "purpose": {
       "type": "string",
       "minLength": 1,
-      "description": "the bounded purpose, written by the owner, in Spanish. The only human field"
+      "description": "the bounded objective, one sentence, in English"
     },
     "created": {
       "type": "string",
