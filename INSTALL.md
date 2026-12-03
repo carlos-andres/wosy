@@ -1,8 +1,8 @@
-# Installing wosy 3.1.0
+# Installing wosy 3.1.1
 
 macOS or Linux. The files are copied, not linked; there is no installer script.
 
-Coming from 2.1.0: do not copy 3.1.0 over it. Read the upgrade notes of `CHANGELOG.md` first, then follow every step below.
+Coming from 2.1.0: do not copy 3.1.1 over it. Read the upgrade notes of `CHANGELOG.md` first, then follow every step below.
 
 ## 1. Prerequisites
 
@@ -16,7 +16,7 @@ cp -Rp ~/.claude ~/.claude.bak-$(date +%Y%m%d)
 
 ## 3. Point the files at your machine, then copy them
 
-Coming from an earlier 3.x release, first remove the files that 3.1.0 replaces or no longer ships. A copy adds and overwrites files; it removes none.
+Coming from a 3.x release before 3.1.0, first remove the files that 3.1.0 replaces or no longer ships. A copy adds and overwrites files; it removes none.
 
 ```bash
 rm -f ~/.claude/hooks/{dispatch-bash,validate-bash,skill-consistency,catalogue-loader}.sh \
@@ -46,13 +46,13 @@ After the rewrite, paths under `$HOME/work/...` name an optional work area that 
 Merge `hooks`, `permissions` and `statusLine` from `claude/settings.example.json` into `~/.claude/settings.json`. Keep your own `env`, `model` and plugins. The example wires 11 hook scripts over 8 events:
 
 - PreToolUse: `dispatch-bash.py` on Bash, `secret_guard.py`, `gate.py` and `orchestrator.py`
-- PostToolUse: `round-record.py` on AskUserQuestion
+- PostToolUse: `secret_guard.py` on Bash, the output filter, and `round-record.py` on AskUserQuestion
 - UserPromptSubmit: `secret_guard.py` and `anchor.py`
 - SessionStart: `skill-consistency.py`, and `catalogue-loader.py` on startup and clear
 - SubagentStart: `badge.py`; SubagentStop: `dispatch-record.py`
 - Stop: `orchestrator.py`; SessionEnd: `session-audit.py`
 
-`validate-bash.py` is not wired on its own: `dispatch-bash.py` runs it as a stage of `~/.claude/hooks/dispatch-bash.stages`, with `secret_guard.py` and `gate.py`. The task hooks do nothing in a session that is not bound to a task, except rule P90 of `orchestrator.py`.
+`rtk-stage.py` and `validate-bash.py` are not wired on their own: `dispatch-bash.py` runs them as stages of `~/.claude/hooks/dispatch-bash.stages`, with `secret_guard.py` and `gate.py`. The `rtk-stage.py` stage is optional and passes when `rtk` is not installed. The task hooks do nothing in a session that is not bound to a task, except rule P90 of `orchestrator.py`.
 
 ## 5. Build brain
 

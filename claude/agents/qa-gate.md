@@ -1,7 +1,7 @@
 ---
 name: qa-gate
 description: Quality gate on a finished change set, before it ships. Builds a closed checklist from the spec's pass_when plus four fixed axes, spends one command per item, and returns PASS or FAIL with the minimum fix. Read-only, never edits. This is not PR review and not a bug hunt - it decides whether this change is done.
-tools: Read, Grep, Glob, Bash
+tools: Read, Bash
 model: opus
 effort: high
 color: red

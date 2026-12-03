@@ -1,7 +1,7 @@
 ---
 name: extractor
 description: Bulk read-and-extract - read a batch of files (digests, logs, documents, transcripts) and write ONE structured output file (JSON or markdown) by a brief that fixes the schema. No judgment across batches, no design, no code edits. Use for mining, inventories and per-file extraction; consolidation and judgment go to a general-purpose agent with an explicit model.
-tools: Read, Grep, Glob, Bash, Write
+tools: Read, Bash, Write
 model: sonnet
 effort: low
 color: yellow

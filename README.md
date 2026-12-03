@@ -2,7 +2,7 @@
 
 A working system for Claude Code: a capped global instruction file, safety hooks, a Subagent classifier, a task protocol with schemas and a phase gate, three method skills, and `brain`, a per-project knowledge store.
 
-wosy 1 (the 1.3.x harness with `install.sh`, watchdog hooks and 15 skills) lives on tag [`v1-final`](../../tree/v1-final). The last 2.x state is on tag [`v2.1.0`](../../tree/v2.1.0). This README describes 3.1.0.
+wosy 1 (the 1.3.x harness with `install.sh`, watchdog hooks and 15 skills) lives on tag [`v1-final`](../../tree/v1-final). The last 2.x state is on tag [`v2.1.0`](../../tree/v2.1.0). This README describes 3.1.1.
 
 ## What's in this repo
 
@@ -14,8 +14,8 @@ claude/            copy into your Claude home (~/.claude)
   rules/           path-scoped rules (browser, code, .devwork, iOS, PHP, SQL)
   agents/          scout, extractor, archaeologist, web-researcher, builder, qa-gate
   skills/          build-method, interview, harness-work
-  hooks/           secret_guard.py + classifier.tsv, dispatch-bash.py + stages, validate-bash.py,
-                   gate.py, orchestrator.py, anchor.py, badge.py, dispatch-record.py,
+  hooks/           secret_guard.py + classifier.tsv, dispatch-bash.py + stages, rtk-stage.py,
+                   validate-bash.py, gate.py, orchestrator.py, anchor.py, badge.py, dispatch-record.py,
                    round-record.py, skill-consistency.py, catalogue-loader.py, session-audit.py
   statusline/      status line and subagent status line
   settings.example.json   hook wiring and permissions to merge into your settings.json
@@ -32,7 +32,7 @@ examples/          connections.md template
 
 ## Install
 
-See [INSTALL.md](INSTALL.md). A 2.1.0 install is not upgraded by copying 3.1.0 over it, and an earlier 3.x install keeps its old shell hooks after the copy: read the upgrade notes in [CHANGELOG.md](CHANGELOG.md).
+See [INSTALL.md](INSTALL.md). A 2.1.0 install is not upgraded by copying 3.1.1 over it, and a 3.x install before 3.1.0 keeps its old shell hooks after the copy: read the upgrade notes in [CHANGELOG.md](CHANGELOG.md).
 
 ## What each part does
 

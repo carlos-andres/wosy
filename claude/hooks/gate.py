@@ -290,6 +290,57 @@ def expand(tok, vars_):
     return UNKNOWN if miss or "$" in out else out
 
 
+def mktemp(text):
+    """The path `$(mktemp [-d] [-q] [-u] [-p dir] [-t prefix] [template])` prints, X's kept, else None."""
+    m = re.fullmatch(r"\$\(\s*mktemp((?:[ \t]+[^\s$`'\"\\;&|()<>]+)*)[ \t]*\)", text)
+    if not m:
+        return None
+    args, base, tpl, i = m[1].split(), None, [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-p", "--tmpdir", "-t"):
+            base, i = (args[i + 1] if a != "-t" and i + 1 < len(args) else base), i + 2
+            continue
+        base = a[9:] if a.startswith("--tmpdir=") else base
+        tpl += [] if a.startswith("-") else [a]
+        i += 1
+    # A template with no -p names its own folder, the cwd when it is relative.
+    p = os.path.join(base or "", tpl[0]) if len(tpl) == 1 else \
+        os.path.join(base or os.environ.get("TMPDIR") or "/tmp", "tmp.XXXXXXXX") if not tpl else ""
+    return os.path.normpath(p) if os.path.isabs(p) else None
+
+
+def unroll(segs):
+    """segs with each `for NAME in words; do ... done` over literal words run once per word, after an assignment of NAME."""
+    out, k = [], 0
+    while k < len(segs):
+        seg, k = segs[k], k + 1
+        w = seg.get("w") or []
+        j = next((n for n, x in enumerate(w) if x not in KEYWORDS), len(w))
+        items = w[j + 3:]
+        if w[j:j + 1] != ["for"] or w[j + 2:j + 3] != ["in"] or not re.fullmatch(r"[A-Za-z_]\w*", w[j + 1:j + 2] and w[j + 1] or "") \
+                or not items or any(re.search(r"[*?[$`~]", x) for x in items) or k >= len(segs) or (segs[k].get("w") or [""])[0] != "do":
+            out.append(seg)
+            continue
+        e, depth = k, 0
+        while e < len(segs):
+            sw = segs[e].get("w") or []
+            depth += sw[:next((n for n, x in enumerate(sw) if x not in KEYWORDS), len(sw))].count("do")
+            depth -= sw[:1] == ["done"]
+            if depth == 0:
+                break
+            e += 1
+        body = unroll(segs[k:e])
+        if e >= len(segs) or len(items) * len(body) > 2000:
+            out.append(seg)
+            continue
+        out.append(seg)
+        for x in items:
+            out += [{"w": [f"{w[j + 1]}={x}"], "r": [], "b": [], "s": [], "op": ";"}] + body
+        k = e
+    return out
+
+
 def uv_run(argv):
     """Index of `run` in `uv [global options] run ...`, else None."""
     i = 1
@@ -308,7 +359,7 @@ def strip(words, vars_, outs=None):
     and of an export or env, and appends the file of `time -o` to outs. xargs appends its input, or puts it at the -I
     string, as an unresolvable ARG."""
     def keep(m):
-        v = expand(m[2], vars_)
+        v = mktemp(m[2]) or expand(m[2], vars_)
         vars_[m[1]] = v if v is not None else "$" + m[1]
     i = 0
     while i < len(words) and (m := ASSIGN.match(words[i])):
@@ -492,7 +543,7 @@ def analyse(cmd, cwd, vars_, depth=0, dels=None):
     def runs():
         nonlocal cwd, targets, argvs
         saved, prev = [], None
-        for seg in segments(lex(cmd)):
+        for seg in unroll(segments(lex(cmd))):
             if "(" in seg:
                 saved.append((cwd, dict(vars_)))
                 prev = None

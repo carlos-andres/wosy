@@ -3,6 +3,7 @@
 
   task-protocol -h         this usage and the event types logbook-event.schema.json allows; exit 0
   task-protocol            with no verb: the same usage; exit 1
+  task-protocol <other>    an unknown verb: one line that names it and points to -h; exit 1
   task-protocol --seal <logbook.jsonl> [--store <db>]   write: stamp, through `brain confirm`, every gotcha:N or lesson:X that a
                                      verification event since the last seal marks after CONFIRMS, up to the next . or ;
                                      (srs E1, factory logbook 13, 20), then append
@@ -186,7 +187,8 @@ MASKS = (
 )
 PEM_BEGIN, PEM_END = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 QUESTION = ("Read the prompt and the files it references; change nothing; report goal, first three actions, BLOCKING gaps, "
-            "non-blocking gaps; end with VERDICT: GO or VERDICT: NO-GO")
+            "non-blocking gaps; then one line BLOCKING_COUNT: <n> with the number of blocking gaps; "
+            "end with VERDICT: GO or VERDICT: NO-GO")
 args = sys.argv[1:]
 opt = lambda k, d=None: args[args.index(k) + 1] if k in args else d
 store = ["--store", opt("--store")] if "--store" in args else []
@@ -229,7 +231,9 @@ epoch = lambda ts: datetime.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(
 
 def blocking(ans):
     """The blocking gaps a probe answer names: the list items under its BLOCKING heading, or 1 for an inline one."""
-    # ponytail: heading-and-bullet heuristic over free prose; ask the probe for a "blocking=<n>" line if it misreads one.
+    # The probe's own count wins over the heading heuristic (the owner, 2026-12-02: recount when the parser misreads).
+    if (c := re.search(r"^[*_\s]*BLOCKING_COUNT[*_\s]*:[*_\s]*(\d+)", ans, re.M)):
+        return int(c[1])
     m = re.search(r"^[#*_ \t-]*blocking(?: gaps?)?\b[*_:\s]*?([^\n]*)\n(.*?)(?=^[^\n]*non-?blocking|^[^\n]*VERDICT:|\Z)",
                   ans, re.I | re.S | re.M)
     if not m:
@@ -240,12 +244,17 @@ def blocking(ans):
         return 0
     items = [i for i in re.findall(r"^\s*(?:[-*•]|\d+[.)])\s+(.*)", m[2], re.M) if not none.match(i)]
     inline = m[1].strip(" *_:")
-    return len(items) or int(bool(inline) and not none.match(inline))
+    # A heading that itself says none ("**Blocking gaps: none**"): the bullets under it are evidence, not gaps.
+    if inline and none.match(inline):
+        return 0
+    return len(items) or int(bool(inline))
 
 wants_help = bool({"-h", "--help"} & set(args))
 if wants_help or not {"--event", "--close", "--seal", "--probe", "--selftest",
                 "--bind", "--phase", "--validate-context", "--round", "--load",
                 "--handoff", "--handoff-check", "--qa", "--question", "--answer", "--measured", "--set", "--get"} & set(args):
+    if args and not wants_help:
+        sys.exit(f"task-protocol: unknown verb {args[0]}; task-protocol -h prints the usage")
     print(__doc__.rstrip())
     print("event types: " + ", ".join(json.load(open(SCHEMA))["properties"]["type"]["enum"]))
     sys.exit(0 if wants_help else 1)
@@ -1062,6 +1071,11 @@ if "--selftest" in args:
         reseal()
         past, refused = time.time() - 100, "no LOAD-PROBE GO blocking=0"
 
+        r, h, n = run("--wrap", "x"), run("-h"), run()
+        case("an unknown verb exits 1 with one line naming it and -h; -h and no verb still print the full usage",
+             r.returncode == 1 and (r.stdout + r.stderr).splitlines() == [
+                 "task-protocol: unknown verb --wrap; task-protocol -h prints the usage"]
+             and h.returncode == 0 and n.returncode == 1 and h.stdout == n.stdout and len(h.stdout.splitlines()) > 40)
         s0 = snap(); r = run("--close", led, "verification", "fixture close")
         case("--close refused with no probe event", r.returncode == 1 and refused in r.stdout + r.stderr and snap() == s0)
         r = run("--probe", nsp, **stub("BLOCKING gaps: none\\nNon-blocking gaps:\\n- a nit\\nVERDICT: GO\\n"))
@@ -1091,6 +1105,8 @@ if "--selftest" in args:
         case("blocking() counts 2 bullets with no 'none' line", blocking("## BLOCKING gaps\n- the plan is missing\n- the ledger ends early\n\n## Non-blocking gaps\n- n\n") == 2)
         case("blocking() counts 1 for an inline gap on the heading", blocking("BLOCKING gaps: the plan is missing\nVERDICT: NO-GO\n") == 1)
         case("blocking() is 0 when the body is 'None.' alone", blocking("## BLOCKING gaps\n\nNone.\n\n## Non-blocking gaps\n- n\n") == 0)
+        case("blocking() is 0 when the heading says none and evidence bullets follow", blocking("**Blocking gaps: none**\n- every file exists\n- the rule is clear\n\n**Non-blocking gaps**\n1. n\n\n**VERDICT: GO**\n") == 0)
+        case("blocking() trusts a BLOCKING_COUNT line over the bullets", blocking("## BLOCKING gaps\n- a\n- b\nBLOCKING_COUNT: 0\nVERDICT: GO\n") == 0 and blocking("BLOCKING_COUNT: 2\nVERDICT: NO-GO\n") == 2)
 
         # From here on a bound task moves only on the owner's approval (R046): a sandbox home whose transcripts approve each move.
         base["CLAUDE_CONFIG_DIR"] = f"{d}/home"

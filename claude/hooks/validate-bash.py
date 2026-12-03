@@ -10,6 +10,7 @@ import locale
 import math
 import os
 import re
+import shlex
 import sys
 
 SPACE = r" \t\n\v\f\r\xa0  -     　"
@@ -354,6 +355,35 @@ def unredirected(m):
     return "" if ">" in m.group() else m.group()
 
 
+def gnu_form(command):
+    """The BSD form of a GNU-only `sed -i` with no suffix argument or `cat -A`, else None. Quoted text is not a command."""
+    lex = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+    lex.whitespace, lex.whitespace_split = " \t\r", True
+    try:
+        toks = list(lex)
+    except ValueError:
+        return None
+    seg = []
+    for t in toks + [";"]:
+        if t and set(t) <= set(";&|()\n"):
+            i = 0
+            while i < len(seg) and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", seg[i]) or seg[i:i + 1] and seg[i] in ("exec", "env", "nohup", "time", "command", "sudo"):
+                i += 1
+            name, args = (os.path.basename(seg[i]), seg[i + 1:]) if i < len(seg) else ("", [])
+            if name == "sed":
+                for k, a in enumerate(args):
+                    if a == "--":
+                        break
+                    if re.fullmatch(r"-[A-Za-z]*i", a) and not (k + 1 < len(args) and re.fullmatch(r"(\.[^/]*)?", args[k + 1])):
+                        return "sed -i with no suffix argument is GNU sed; BSD sed reads the next word as the suffix. Write sed -i '' 's/x/y/' f"
+            elif name == "cat" and any(re.fullmatch(r"-[A-Za-z]*A[A-Za-z]*", a) for a in args[:args.index("--") if "--" in args else None]):
+                return "cat -A is GNU cat; BSD cat has no -A. Write cat -et f"
+            seg = []
+        else:
+            seg.append(t)
+    return None
+
+
 def main():
     global LIBC
     import ctypes
@@ -441,6 +471,9 @@ def main():
         unquoted = "\n".join(re.sub(r'"[^"]*"', "", re.sub(r"'[^']*'", "", line)) for line in rest)
         if grep(DB_WRITE, words("\n".join(rest))) or grep(DB_FED, unquoted):
             block("a database client would write (a SQL write word, or input fed with '<' or a pipe) outside the local profile, and a prod-touching tool is read-only by default. The session does not run it and does not hand the user a line to run: it reports the command and why it is needed, and the user decides.")
+    # A warning, not a denial: only additionalContext reaches the model when the hook exits 0.
+    if gnu := gnu_form(command):
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": f"validate-bash: {gnu}"}}))
     if grep(r"rm\s+-rf\s+\.\b", w):
         sys.stderr.write("WARN validate-bash: rm -rf in cwd — allowed but verify scope\n")
     sys.exit(0)

@@ -15,3 +15,4 @@ description: Rules for work on the Claude harness itself. Use when you read or c
 
 - Do not enforce a convention the adoption data says is dead. A rule that lives only in a document is a wish.
 - Save tokens, keep the essence — measure where the weight is; cut structure losslessly, prove it byte-identical.
+- An edited agent definition is served one turn late, whether Edit or `cp` wrote it (measured 2026-12-03, three mislabeled arms). Before a measured dispatch, send a load probe in its own turn, and read each run's arm from its transcript, never from the dispatch order.

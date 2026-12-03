@@ -1,5 +1,5 @@
 # Stages of dispatch-bash.py, one command per line.
-?rtk hook claude
+?/opt/homebrew/bin/python3 -S -B /Users/you/.claude/hooks/rtk-stage.py
 /Users/you/.claude/hooks/validate-bash.py
 /opt/homebrew/bin/python3 /Users/you/.claude/hooks/secret_guard.py
 /opt/homebrew/bin/python3 -S -B /Users/you/.claude/hooks/gate.py

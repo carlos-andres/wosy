@@ -220,6 +220,16 @@
             "timeout": 30
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/homebrew/bin/python3 /Users/you/.claude/hooks/secret_guard.py",
+            "timeout": 120
+          }
+        ]
       }
     ],
     "PreToolUse": [

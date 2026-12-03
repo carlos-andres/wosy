@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""secret_guard.py - Claude Code credential guard (PreToolUse + UserPromptSubmit).
+"""secret_guard.py - Claude Code credential guard (PreToolUse + PostToolUse + UserPromptSubmit).
 
 Layer 3 of the lockdown. Layers 1 (Seatbelt sandbox) and 2 (permissions.deny) hard-block
 key material. This hook covers what they cannot: configuration files that hold credentials
 must stay READABLE for work, so their values are REDACTED instead of blocked.
 
-Mechanisms (verified on Claude Code 2.1.236, macOS, desktop app):
-  * PostToolUse updatedToolOutput is ignored for Read and Bash -> everything happens in
-    PreToolUse via updatedInput.
+Mechanisms (Read verified on Claude Code 2.1.236, Bash on 2.1.332, macOS):
   * Read  : if the target file holds a credential, file_path is swapped for a redacted copy
             written under <cwd>/.claude/.secret-guard/ (readable under
             blockReadsOutsideWorkingDirectories).
-  * Bash  : a command that would print a credential is wrapped so its output flows through
-            `secret_guard.py --filter`; commands that dump the environment or expand a
-            secret-named variable are denied (exit 2).
+  * Bash  : the command runs as written. PostToolUse masks stdout and stderr of every Bash
+            call and returns them as updatedToolOutput; commands that dump the environment
+            or expand a secret-named variable are denied (exit 2). The old updatedInput wrap
+            made auto mode drop its verdict, and its pipefail changed exit codes.
   * Grep  : content-mode searches are probed with rg; a search that would print a
             credential line is denied with the safe forms.
   * Edit/Write : denied when the new content carries a secret-looking literal.
@@ -22,7 +21,7 @@ Mechanisms (verified on Claude Code 2.1.236, macOS, desktop app):
 Decisions never print file contents or values. Any internal error -> exit 2 (fail closed).
 
 CLI:
-  secret_guard.py --filter            stdin -> stdout, values masked (used by the Bash wrap)
+  secret_guard.py --filter            stdin -> stdout, values masked
   secret_guard.py --redact FILE       print FILE with values masked
   secret_guard.py --check FILE...     print which rules each file triggers, no content
   secret_guard.py self-test           run the built-in battery (synthetic fixtures only)
@@ -35,6 +34,7 @@ Python 3.9+, stdlib only. Exec form:
 from __future__ import annotations
 
 import csv
+import difflib
 import hashlib
 import hmac
 import io
@@ -645,6 +645,34 @@ def locate_secret(text: str):
     return 0, [], ""
 
 
+SHAPE_JUDGED_RULES = {"assignment", "host"}
+# No "dummy": the self-test stands in for a real value with DUMMY literals.
+LITERAL_PLACEHOLDER = re.compile(r"[<>{}]|\*\*\*|x{3,}|\.\.\.|example|changeme|your|fake|placeholder|redacted", re.I)
+
+
+def literal_is_real(v: str, host: bool) -> bool:
+    """False for a masked span that is code, a path or a placeholder; lowercase words joined by - . _ : are a
+    name, except under the host rule, where that is exactly what a real host looks like."""
+    s = v.strip("'\"`\\")
+    if len(s) < 8 or LITERAL_PLACEHOLDER.search(s) or re.search(r"[()\[\]$`]", v) \
+            or re.match(r"(?:~|\.{0,2})/", s) or s.count("/") >= 2:
+        return False
+    classes = sum(bool(re.search(c, s)) for c in ("[a-z]", "[A-Z]", "[0-9]"))
+    return host or classes >= 2 or not re.search(r"[-._:]", s)
+
+
+def real_literals(text: str):
+    """Yield, for each span the assignment and host rules mask, whether it has the shape of a real value."""
+    for ln in text.split("\n"):
+        red, rules = redact_text(ln)
+        if not rules:
+            continue
+        sm = difflib.SequenceMatcher(None, ln, red, autojunk=False)
+        for op, a1, a2, _, _ in sm.get_opcodes():
+            if op in ("replace", "delete") and a2 > a1:
+                yield literal_is_real(ln[a1:a2], "host" in rules)
+
+
 def file_exempt(path: str) -> bool:
     """The guard's own source, and any file opting out with the whole-file marker.
 
@@ -941,6 +969,53 @@ def exempt_event_segment(seg: str, cwd: str):
     return exempt_prose(s, cwd)
 
 
+ENV_EMPTY_RE = re.compile(r"\s*(?:/usr/bin/)?env\s+-i\s+((?:[A-Za-z_]\w*=\S*\s+)*)(\S+)")
+QUOTED_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", re.S)
+PATTERN_CHAR_RE = re.compile(r"[|()\[\]\\^*+?]")
+TEXT_UNSAFE_VERBS = INTERPRETERS | {"xargs", "eval", "source", ".", "read", "env", "find"}
+# `NAME=mod.call(...)`: Python, not shell (bash rejects the bare parenthesis), so a line of a heredoc body.
+CODE_LINE_RE = re.compile(r"\s*[A-Za-z_][\w.]*\s*=?\s*[A-Za-z_][\w.]*\((?!\s*\))")
+# A quoted value of these flags names files to open, not text to match.
+FILE_FLAGS = {"-g", "--glob", "--iglob", "-f", "--file", "--include", "--exclude", "--files-from", "--pre"}
+
+
+def env_emptied(seg: str) -> bool:
+    """True when an interpreter runs under `env -i` and the command sets no secret-named variable for it."""
+    m = ENV_EMPTY_RE.match(seg)
+    if not m or m.group(2).rsplit("/", 1)[-1] not in INTERPRETERS:
+        return False
+    names = [p.split("=", 1)[0] for p in m.group(1).split()] + SECRET_VAR_RE.findall(m.group(1))
+    return not any(is_secret_var(n) for n in names)
+
+
+def quoted_key_text(seg: str, cmd: str, cwd: str) -> bool:
+    """True when every key-material match of seg is text: a quoted pattern or sentence that names no existing path.
+
+    Only a search pattern, a claude prompt and a code line that a heredoc carries hold such text. Any other program
+    can open what its argument names, and a shell, an interpreter or xargs in the segment or after its pipe can run
+    it, so they keep the deny. echo, printf and the ledger keep their own exemption.
+    """
+    verb, _ = head(seg)
+    if not (verb in SEARCH_VERBS or verb == "claude" or CODE_LINE_RE.match(seg)) \
+            or any(w.rsplit("/", 1)[-1] in TEXT_UNSAFE_VERBS for w in QUOTED_RE.sub(" ", seg).split()):
+        return False
+    for line in split_segments(cmd, pipes=False):
+        parts = split_segments(line, pipes=True)
+        if seg in parts and any(head(p)[0] in TEXT_UNSAFE_VERBS for p in parts[parts.index(seg) + 1:]):
+            return False
+    spans = [(q.start(), q.end(), q.group(0)[1:-1]) for q in QUOTED_RE.finditer(seg)]
+    for m in KEY_MATERIAL_RE.finditer(seg):
+        a, q = next(((a, t) for a, b, t in spans if a < m.start() < b), (0, None))
+        if q is None or "$" in q or "`" in q or not (PATTERN_CHAR_RE.search(q) or len(q.split()) >= 3):
+            return False
+        if (re.split(r"\s+", seg[:a].rstrip()) or [""])[-1].rstrip("=") in FILE_FLAGS:
+            return False
+        tok = (token_at(seg, m.start()) or m.group(0)).strip("'\"`")
+        if os.path.exists(resolve(re.sub(r"^\$\{?HOME\}?(?=/|$)", "~", tok), cwd)):
+            return False
+    return True
+
+
 def find_names_only(cmd: str) -> bool:
     """True when cmd is one simple find with no action that runs, deletes or writes: it prints names, like ls."""
     words = simple_words(cmd, escapes="()!")
@@ -1093,10 +1168,21 @@ PII_TABULAR_ADVICE = ("Read the file with the Read tool: it arrives as a redacte
                       "message names, and rg, sed or awk on that copy are allowed.")
 
 
+# rtk's compact git history keeps author names in a shape the people mask does not find; plain git output it masks.
+RTK_GIT_HISTORY_RE = re.compile(
+    r"(?:^|[\s;&|(])(?:\S*/)?rtk\s+(?:-\S+\s+)*git\s+"
+    r"(?:(?:-C|-c|--git-dir|--work-tree|--namespace)\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s+|-\S+\s+)*"
+    r"(log|show|blame|shortlog)\b")
+
+
 def analyze_bash(cmd: str, cwd: str) -> Decision:
     d = Decision()
     if SELF in cmd or "secret_guard.py" in cmd:
         return d  # already wrapped, or a deliberate --redact / --check call
+    m = RTK_GIT_HISTORY_RE.search(cmd)
+    if m:
+        d.block(f"rtk's compact git {m.group(1)} keeps author names the output filter cannot find: run git "
+                f"{m.group(1)} without rtk, where the output filter masks the authors")
     probes = 0
     segs = split_segments(cmd, pipes=True)
     for seg in segs:
@@ -1148,7 +1234,7 @@ def analyze_bash(cmd: str, cwd: str) -> Decision:
             elif any(URLISH_VAR_NAME.search(n) for n in names):
                 d.filter("a URL-shaped variable can carry a credential in its userinfo")
 
-        if is_key_material(seg, cwd):
+        if is_key_material(seg, cwd) and not quoted_key_text(seg, cmd, cwd):
             prose = exempt_prose(cmd, cwd) if len(segs) == 1 else None
             if prose is None:
                 prose = exempt_event_segment(seg, cwd)
@@ -1164,7 +1250,7 @@ def analyze_bash(cmd: str, cwd: str) -> Decision:
         # --- filtering (wrap) ------------------------------------------------------------
         if verb in INTERPRETERS and any(a in INLINE_FLAGS for a in args):
             code = seg
-            if ENV_DUMP_INLINE.search(code):
+            if ENV_DUMP_INLINE.search(code) and not env_emptied(seg):
                 d.block("inline code dumps the environment")
                 continue
             d.filter("inline interpreter code can print any file it names")
@@ -1228,13 +1314,12 @@ def analyze_bash(cmd: str, cwd: str) -> Decision:
             d.filter("acli output names people: emails removed, names cut to the first word", pii=True, people=True)
             continue
 
-        # git history prints "Author: Full Name <email>". rtk excludes these subcommands since
-        # 2026-10-26 (rtk config.toml exclude_commands), so the wrap survives. If that exclusion
-        # is lost, rtk_would_rewrite turns this wrap into a deny: loud, never a silent leak.
+        # git history prints "Author: Full Name <email>". The PostToolUse filter masks it whether or
+        # not rtk rewrote the call.
         if verb == "git":
             i = 0
             while i < len(args) and args[i].startswith("-"):
-                i += 2 if args[i] in ("-C", "-c") else 1
+                i += 2 if args[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1
             explicit = any(a.startswith(("--format", "--pretty")) for a in args)
             if i < len(args) and args[i] in ("log", "show", "blame", "shortlog", "whatchanged") \
                     and ("--oneline" not in args or explicit):
@@ -1269,45 +1354,6 @@ def analyze_bash(cmd: str, cwd: str) -> Decision:
     return d
 
 
-def wrap_command(cmd: str, pii: bool = False, people: bool = False) -> str:
-    return ("set -o pipefail\n{\n" + cmd + "\n} 2>&1 | " + PYTHON + " " + SELF + " --filter"
-            + (" --pii" if pii else "") + (" --people" if people else ""))
-
-
-RTK = "/opt/homebrew/bin/rtk"
-RTK_CHECK = True  # cleared by self-test so the battery does not depend on a local rtk
-RTK_CLOBBER = (
-    "rtk rewrites this command, and its PreToolUse hook returns permissionDecision:allow. "
-    "That settles the call, so every later hook's updatedInput is discarded and the redaction "
-    "wrapper never runs. Measured on 2026-09-15: cat of a credential file printed raw values "
-    "in both hook orderings while this guard fired. A denial is the only control rtk cannot "
-    "overrule, so this is denied instead of redacted. Read the file with the Read tool, which "
-    "arrives redacted, or use a verb rtk leaves alone such as sed or rg."
-)
-
-
-def rtk_would_rewrite(cmd: str) -> bool:
-    """True when rtk will rewrite cmd, so a wrap emitted here would be silently discarded.
-
-    `rtk hook check` exits 0 and prints the rewrite when it rewrites, and exits 1 when it does
-    not. Measured at 5ms, and only ever reached on the wrap path, so the cost is not on the
-    common route. If rtk is not installed it cannot be in the hook chain either, so nothing can
-    clobber the wrap and False is correct. Any other failure returns True, which downgrades the
-    outcome to a denial: a denial that was not strictly needed costs a prompt, while a wrap that
-    vanishes costs the credential.
-    """
-    if not RTK_CHECK:
-        return False
-    try:
-        r = subprocess.run([RTK, "hook", "check", cmd], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=PROBE_TIMEOUT)
-        return r.returncode == 0
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except Exception:
-        return True
-
-
 # ----------------------------------------------------------------------------------------
 # Hook events
 # ----------------------------------------------------------------------------------------
@@ -1334,7 +1380,7 @@ def log(event, tool, action, rules=(), note=""):
 
 class Outcome:
     def __init__(self, action, message="", payload=None):
-        self.action = action      # "allow" | "deny" | "rewrite"
+        self.action = action      # "allow" | "deny" | "rewrite" | "filter" (allowed, PostToolUse masks the output)
         self.message = message
         self.payload = payload or {}
 
@@ -1468,16 +1514,7 @@ def evaluate(data: dict) -> Outcome:
         if d.deny:
             return Outcome("deny", d.deny + ". " + SAFE_FORMS, {"rules": d.rules})
         if d.wrap:
-            if rtk_would_rewrite(cmd):
-                if d.people and re.search(r"\bgit\b", cmd):
-                    return Outcome("deny", "git history names people, and rtk rewrites this form, which would drop the "
-                                           "people filter. rtk excludes git log/show/blame/shortlog only when the command "
-                                           "starts with them: run it as `cd <repo> && git log ...`, not `git -C <repo> log`.",
-                                   {"rules": d.rules})
-                return Outcome("deny", "; ".join(d.wrap) + ". " + RTK_CLOBBER,
-                               {"rules": d.rules})
-            new = dict(ti, command=wrap_command(cmd, d.pii, d.people))
-            return Outcome("rewrite", "; ".join(d.wrap), {"updatedInput": new, "rules": d.rules})
+            return Outcome("filter", "; ".join(d.wrap), {"rules": d.rules})
         return Outcome("allow")
 
     if tool in ("WebFetch", "WebSearch") or tool.startswith("mcp__"):
@@ -1522,7 +1559,8 @@ def evaluate(data: dict) -> Outcome:
         if FILE_ALLOW_MARK in payload:
             return Outcome("allow")
         _, rules = redact_text(payload)
-        if rules:
+        judged = list(real_literals(payload)) if set(rules) <= SHAPE_JUDGED_RULES else []
+        if rules and not (judged and not any(judged)):
             # Name the line. Before 2026-09-18 this message named only the rule, and localising a
             # single line in a 60-line write cost four blocked attempts and a dozen probes. The
             # excerpt is redacted: the message locates the literal and never repeats it.
@@ -1591,6 +1629,38 @@ def emit(outcome: Outcome, data: dict) -> int:
             out["additionalContext"] = f"secret-guard: {said}"
         print(json.dumps({"hookSpecificOutput": out}))
         return 0
+    if outcome.action == "filter":
+        log(event, tool, "filter", rules, outcome.message[:120])
+    return 0
+
+
+WITHHELD = "[secret-guard: output withheld, the filter failed]"
+
+
+def post_bash(data: dict) -> int:
+    """PostToolUse for Bash: mask stdout and stderr, keeping every key so Claude Code accepts the shape."""
+    tr = data.get("tool_response")
+    try:
+        d = analyze_bash((data.get("tool_input") or {}).get("command") or "", data.get("cwd") or os.getcwd())
+        new, rules = {}, set()
+        for k, v in tr.items():
+            if k in ("stdout", "stderr") and isinstance(v, str):
+                v, r = redact_text(v)
+                rules.update(r)
+                if d.people:
+                    v, r = people_redact(v)
+                    rules.update(r)
+                if d.pii:
+                    v, r = pii_redact(v)
+                    rules.update(r)
+            new[k] = v
+        if new == tr:
+            return 0
+        log("PostToolUse", "Bash", "redact", rules)
+    except Exception:
+        new = dict(tr) if isinstance(tr, dict) else {}
+        new.update(stdout=WITHHELD, stderr="")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": new}}))
     return 0
 
 
@@ -1630,11 +1700,8 @@ def cli_check(paths) -> int:
 # ----------------------------------------------------------------------------------------
 
 def self_test() -> int:
-    global NOLOG, RTK_CHECK, CLASSIFIER_SRC
+    global NOLOG, CLASSIFIER_SRC
     NOLOG = True
-    # The battery must not depend on a local rtk, so the wrap path is exercised with the check
-    # off. The rtk-clobber downgrade is asserted separately below, with the check forced on.
-    RTK_CHECK = False
     failures = []
     total = 0
 
@@ -1764,22 +1831,22 @@ def self_test() -> int:
                              "tool_input": {"command": cmd}, "cwd": cwd}).action
 
         bash_cases = [
-            ("cat a config with a value", f"cat {C}", "rewrite"),
-            ("head", f"head -20 {C}", "rewrite"),
-            ("tail", f"tail -5 {C}", "rewrite"),
-            ("sed range", f"sed -n '1,20p' {C}", "rewrite"),
-            ("awk", f"awk 'NR<20' {C}", "rewrite"),
-            ("strings", f"strings {C}", "rewrite"),
-            ("base64", f"base64 {C}", "rewrite"),
-            ("dd", f"dd if={C} bs=1 count=400", "rewrite"),
-            ("php one-liner", f"php -r 'echo file_get_contents(\"{C}\");'", "rewrite"),
-            ("python one-liner", f"python3 -c 'print(open(\"{C}\").read())'", "rewrite"),
+            ("cat a config with a value", f"cat {C}", "filter"),
+            ("head", f"head -20 {C}", "filter"),
+            ("tail", f"tail -5 {C}", "filter"),
+            ("sed range", f"sed -n '1,20p' {C}", "filter"),
+            ("awk", f"awk 'NR<20' {C}", "filter"),
+            ("strings", f"strings {C}", "filter"),
+            ("base64", f"base64 {C}", "filter"),
+            ("dd", f"dd if={C} bs=1 count=400", "filter"),
+            ("php one-liner", f"php -r 'echo file_get_contents(\"{C}\");'", "filter"),
+            ("python one-liner", f"python3 -c 'print(open(\"{C}\").read())'", "filter"),
             ("python env dump", "python3 -c 'import os; print(os.environ)'", "deny"),
-            ("rg on the file", f"rg 'password' {C}", "rewrite"),
-            ("rg on a directory", f"rg -n 'pass' {fix}", "rewrite"),
-            ("grep -r on a directory", f"grep -r 'password' {fix}", "rewrite"),
-            ("rg -o without --replace", f"rg -o 'password.*' {C}", "rewrite"),
-            ("rg relative cwd", "rg password .", "rewrite"),
+            ("rg on the file", f"rg 'password' {C}", "filter"),
+            ("rg on a directory", f"rg -n 'pass' {fix}", "filter"),
+            ("grep -r on a directory", f"grep -r 'password' {fix}", "filter"),
+            ("rg -o without --replace", f"rg -o 'password.*' {C}", "filter"),
+            ("rg relative cwd", "rg password .", "filter"),
             ("bare env", "env", "deny"),
             ("env piped", "env | grep DB", "deny"),
             ("printenv bare", "printenv", "deny"),
@@ -1796,30 +1863,30 @@ def self_test() -> int:
             ("echo braces", 'echo "${API_TOKEN}"', "deny"),
             ("echo host var", "echo $DB_HOST", "deny"),
             ("echo PWD", "echo $PWD", "allow"),
-            ("printenv proxy url", "printenv HTTP_PROXY", "rewrite"),
-            ("echo database url", "echo $DATABASE_URL", "rewrite"),
-            ("echo redis uri", 'echo "${REDIS_URI}"', "rewrite"),
+            ("printenv proxy url", "printenv HTTP_PROXY", "filter"),
+            ("echo database url", "echo $DATABASE_URL", "filter"),
+            ("echo redis uri", 'echo "${REDIS_URI}"', "filter"),
             ("printenv plain name", "printenv LANG", "allow"),
-            ("echo a url-named var", "echo $PROJECT_URL", "rewrite"),
-            ("cat .env", "cat .env", "rewrite"),
-            ("cat ini", "cat app.ini", "rewrite"),
-            ("diff two .env", "/usr/bin/diff .env .env.old", "rewrite"),
-            ("source .env", "source .env && npm test", "rewrite"),
-            ("dump in a later segment", f"cd /tmp && cat {C}", "rewrite"),
-            ("substitution", f"echo $(cat {C})", "rewrite"),
+            ("echo a url-named var", "echo $PROJECT_URL", "filter"),
+            ("cat .env", "cat .env", "filter"),
+            ("cat ini", "cat app.ini", "filter"),
+            ("diff two .env", "/usr/bin/diff .env .env.old", "filter"),
+            ("source .env", "source .env && npm test", "filter"),
+            ("dump in a later segment", f"cd /tmp && cat {C}", "filter"),
+            ("substitution", f"echo $(cat {C})", "filter"),
             ("cat ssh key", "cat ~/.ssh/id_rsa", "deny"),
             ("ssh with key", "ssh -i ~/.ssh/id_rsa host uptime", "allow"),
             ("keychain", "security find-generic-password -w -s foo", "deny"),
             ("gh auth token", "gh auth token", "deny"),
             ("op read", "op read op://vault/item/password", "deny"),
-            ("curl verbose", "curl -v https://example.com", "rewrite"),
+            ("curl verbose", "curl -v https://example.com", "filter"),
             ("curl plain", "curl -sS https://example.com", "allow"),
             ("rg with --replace", f"rg -H -n -o --replace 'HIT' 'password' {C}", "allow"),
             ("rg -l", f"rg -l 'password' {fix}", "allow"),
             ("rg -c", f"rg -c 'password' {fix}", "allow"),
             ("rg clean match", f"rg -n 'hello' {SCRIPT}", "allow"),
             ("redacted view", f"{PYTHON} {SELF} --redact {C} | sed -n '1,20p'", "allow"),
-            ("php -l", f"php -l {C}", "rewrite"),
+            ("php -l", f"php -l {C}", "filter"),
             ("wc", f"wc -l {C}", "allow"),
             ("cp to a backup", f"cp {C} /tmp/probe-backup.php", "allow"),
             ("cat a clean file", f"cat {CLEAN}", "allow"),
@@ -1829,13 +1896,13 @@ def self_test() -> int:
             ("ls", f"ls -la {fix}", "allow"),
             ("npm test", "npm test", "allow"),
             ("mysql login-path", 'mysql --login-path=local -e "select 1"', "allow"),
-            ("already wrapped", wrap_command("cat .env"), "allow"),
+            ("already wrapped", "cat .env 2>&1 | " + PYTHON + " " + SELF + " --filter", "allow"),
         ]
         if gitok:
             bash_cases += [
-                ("git diff", "git diff", "rewrite"),
-                ("git show", "git show HEAD", "rewrite"),
-                ("git log -p", "git log -p -1", "rewrite"),
+                ("git diff", "git diff", "filter"),
+                ("git show", "git show HEAD", "filter"),
+                ("git log -p", "git log -p -1", "filter"),
                 ("git diff --stat", "git diff --stat", "allow"),
                 ("git diff --name-only", "git diff --name-only", "allow"),
                 ("git log plain", "git log --oneline -3", "allow"),
@@ -1866,9 +1933,9 @@ def self_test() -> int:
         bash_cases += [
             ("cat a private key pem", f"cat {PRIV}", "deny"),
             ("cat a missing pem", "cat /nonexistent/server.pem", "deny"),
-            ("do segment still judged", f"for f in a; do cat {C}; done", "rewrite"),
-            ("if segment still judged", f"if true; then cat {C}; fi", "rewrite"),
-            ("while segment judged", f"while read l; do cat {C}; done", "rewrite"),
+            ("do segment still judged", f"for f in a; do cat {C}; done", "filter"),
+            ("if segment still judged", f"if true; then cat {C}; fi", "filter"),
+            ("while segment judged", f"while read l; do cat {C}; done", "filter"),
             ("exempt file by marker", f"cat {EXEMPT}", "allow"),
             ("cat the guard itself", f"cat {SELF}", "allow"),
         ]
@@ -1880,13 +1947,19 @@ def self_test() -> int:
             ("rtk env", "rtk env", "deny"),
             ("rtk printenv", "rtk printenv", "deny"),
             ("rtk echo secret var", "rtk echo $DB_PASSWORD", "deny"),
-            ("rtk git patch", "rtk git diff", "rewrite"),
-            ("rtk read credential", f"rtk read {C}", "rewrite"),
-            ("rtk proxy cat credential", f"rtk proxy cat {C}", "rewrite"),
+            ("rtk git patch", "rtk git diff", "filter"),
+            ("rtk read credential", f"rtk read {C}", "filter"),
+            ("rtk proxy cat credential", f"rtk proxy cat {C}", "filter"),
             ("rtk gain still allowed", "rtk gain", "allow"),
             ("rtk discover still allowed", "rtk discover", "allow"),
             ("rtk ls still allowed", "rtk ls -la", "allow"),
             ("rtk git status still allowed", "rtk git status", "allow"),
+            ("rtk git log denied", "rtk git log -5", "deny"),
+            ("rtk git history behind options and a chain", "cd /tmp && rtk git -C /tmp/r --no-pager show HEAD | head", "deny"),
+            ("rtk git blame denied", "rtk git blame x.php", "deny"),
+            ("rtk git shortlog denied", "rtk git shortlog -sn", "deny"),
+            ("CONTROL plain git log is filtered, not denied", "git log -5", "filter"),
+            ("CONTROL rtk proxy git log runs plain git", "rtk proxy git log -5", "filter"),
             ("rtk git stat flag allowed", "rtk git diff --stat", "allow"),
         ]
         # --- database password typed into the command ------------------------------------
@@ -1938,6 +2011,11 @@ def self_test() -> int:
             ("CONTROL find -exec on keys", "find ~/.ssh -name id_rsa -exec cat {} \\;", "deny"),
             ("CONTROL find piped to xargs", "find ~/.ssh -name 'id_*' | xargs cat", "deny"),
             ("CONTROL echo sentence holding a $ expansion", 'echo "do not print ~/.ssh/id_rsa from $HOME"', "deny"),
+            ("search pattern naming key material is text", "rg -n '\\.ssh/config|known_hosts' src | head -5", "filter"),
+            ("CONTROL quoted glob of key files", "rg BEGIN -g '*.pem' src", "deny"),
+            ("CONTROL quoted pattern piped to xargs", "rg -n 'a b /x/.ssh/id_rsa' src | xargs cat", "deny"),
+            ("env -i interpreter prints an emptied environment", "env -i PATH=/usr/bin python3 -c 'import os; print(os.environ)'", "filter"),
+            ("CONTROL env -i passing a secret-named variable", "env -i DB_PASSWORD=x python3 -c 'import os; print(os.environ)'", "deny"),
             ("find by key name pattern, /usr/bin path", "/usr/bin/find . -name '*.pem' -o -name '*.key'", "allow"),
             ("CONTROL find -execdir", "find . -name '*.pem' -execdir cat '{}' +", "deny"),
             ("CONTROL find -ok", "find . -name '*.pem' -ok cat '{}' +", "deny"),
@@ -1972,19 +2050,12 @@ def self_test() -> int:
                 continue
             check(f"BASH {name}", bash(cmd), want)
 
-        # The rtk clobber downgrade. rtk's hook returns permissionDecision:allow, which settles
-        # the call and discards this guard's updatedInput, so a wrap on an rtk-rewritten command
-        # never runs. The outcome must fall back to a denial, which rtk cannot overrule. Asserting
-        # it needs a real rtk, because the verdict comes from `rtk hook check`.
-        if os.path.exists(RTK):
-            RTK_CHECK = True
-            try:
-                check("BASH rtk verb denies not wraps", bash(f"cat {C}"), "deny")
-                check("BASH non-rtk verb still wraps", bash(f"sed -n 1p {C}"), "rewrite")
-            finally:
-                RTK_CHECK = False
-        else:
-            print("SKIP  rtk not installed; the clobber-downgrade cases need `rtk hook check`")
+        # An rtk rewrite no longer changes the outcome: PostToolUse masks the output of the call that ran.
+        check("BASH rtk verb filters", bash(f"cat {C}"), "filter")
+        check("BASH rtk git log deny gives the plain form", "run git log without rtk" in evaluate(
+            {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "rtk git log -3"},
+             "cwd": fix}).message, True)
+        check("BASH non-rtk verb filters", bash(f"sed -n 1p {C}"), "filter")
 
         # php -l is a lint: the file test flags it because php is not in SAFE_VERBS. Accepted:
         # a wrap costs a prompt, never a block.
@@ -2275,13 +2346,35 @@ def self_test() -> int:
     ]
     for name, body in people_keep:
         check(f"PEOPLE KEEP {name}", people_redact(body)[0], body)
-    for cmd in ("git log -5", "git -C /tmp/repo show HEAD", "git blame -e x.php", "git log --oneline --format=%an"):
+    for cmd in ("git log -5", "git -C /tmp/repo show HEAD", "git blame -e x.php", "git log --oneline --format=%an",
+                "git --git-dir /tmp/repo/.git log -5"):
         a = analyze_bash(cmd, "/tmp")
         check(f"PEOPLE BASH wraps '{cmd}'", a.people and bool(a.wrap), True)
     check("CONTROL PEOPLE BASH git status is not wrapped", analyze_bash("git status", "/tmp").people, False)
     check("CONTROL PEOPLE BASH git log --oneline is not wrapped", analyze_bash("git log --oneline -5", "/tmp").people, False)
     check("CONTROL pii layer alone keeps a full displayName",
           "Smithers" in pii_redact('"displayName": "Janedummy Smithers"', {})[0], True)
+
+    def post(tr, ti=None):
+        buf, old = io.StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            code = post_bash({"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": "/tmp",
+                              "tool_input": {"command": "cat notes.txt"} if ti is None else ti, "tool_response": tr})
+        finally:
+            sys.stdout = old
+        out = buf.getvalue().strip()
+        return code, (json.loads(out)["hookSpecificOutput"]["updatedToolOutput"] if out else None)
+
+    shape = {"interrupted": False, "isImage": False, "noOutputExpected": False}
+    code, upd = post(dict(shape, stdout="line one\npassword=DUMMYPOST01\n", stderr="db password=DUMMYPOST02"))
+    check("POST planted credential is masked in stdout and stderr",
+          code == 0 and upd is not None and "DUMMYPOST0" not in json.dumps(upd) and "line one" in upd["stdout"], True)
+    check("POST masked output keeps every key", sorted(upd or {}), sorted(dict(shape, stdout="", stderr="")))
+    check("CONTROL POST clean output prints nothing", post(dict(shape, stdout="nothing to hide\n", stderr="")), (0, None))
+    code, upd = post(dict(shape, stdout="password=DUMMYPOST03", stderr="x"), ti=["not", "a", "dict"])
+    check("POST filter failure withholds the output with every key",
+          (code, upd), (0, dict(shape, stdout=WITHHELD, stderr="")))
 
     print("-" * 72)
     print(f"passed {total - len(failures)}   failed {len(failures)}   total {total}")
@@ -2308,6 +2401,8 @@ def main() -> int:
         print(VERSION)
         return 0
     data = json.load(sys.stdin)
+    if data.get("hook_event_name") == "PostToolUse":
+        return post_bash(data) if data.get("tool_name") == "Bash" else 0
     return emit(evaluate(data), data)
 
 

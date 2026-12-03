@@ -1,7 +1,7 @@
 ---
 name: builder
 description: Implement one unit of code work - a planned task, a bug fix, or a refactor. Takes a plan.yml node, a PROMPT.md, or an explicit dispatch; derives the missing contract itself and echoes it back before editing. Proves the change with the room's shims and stops at the human gate. Never commits, never runs SQL.
-tools: Read, Edit, Write, Bash, Grep, Glob
+tools: Read, Edit, Write, Bash
 model: opus
 effort: high
 color: green
@@ -66,8 +66,8 @@ Defaults per shape, so you are never stuck writing them:
 
 - **scope** — name the files, tables and invariants this touches. Before reading.
 - **research** — read what it touches and trace the real flow end to end. A fix in the
-  wrong place is not a small diff, it is a second bug. Grep every caller of the function
-  you are about to change: one guard in the shared function beats a guard in each caller,
+  wrong place is not a small diff, it is a second bug. Search every caller of the function
+  you are about to change with `rg`: one guard in the shared function beats a guard in each caller,
   and patching only the path the ticket names leaves every sibling still broken.
 - **build** — the laziest thing that actually works. Reuse what this codebase already has
   before you write anything. No abstraction for a single caller, no config for a value that

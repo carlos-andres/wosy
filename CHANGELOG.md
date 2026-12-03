@@ -4,6 +4,32 @@ All notable changes to the WOSY system. Reverse-chronological. One line per chan
 
 The deep changelog (binary shas, gate status, test counts) lives in `docs/WOSY.md` §13.
 
+## 3.1.1 — 2026-12-03
+
+The secret guard now masks the output of a Bash call after it runs instead of rewriting the command before it, so a command runs as written and returns its own exit code. rtk rewrites only a simple command, several guard rules stop denying text that only names a secret, and the agents search with `rg` through Bash.
+
+**Upgrade note.** A copy adds `claude/hooks/rtk-stage.py` and a `dispatch-bash.stages` that runs it; it removes nothing. Then merge `claude/settings.example.json` again: it adds a PostToolUse entry on Bash for `secret_guard.py`, the output filter. Without that entry the output of a Bash call is not masked, because the guard no longer wraps the command. The example still wires 11 hook scripts over 8 events.
+
+### Added
+- `claude/hooks/rtk-stage.py`: the first stage of `dispatch-bash.py`. It runs `rtk hook claude` and keeps the rewrite only for a simple command: one command with no `;`, `&`, `|` or newline outside quotes, that does not begin with a variable assignment and is not `git log`, `show`, `blame` or `shortlog`. Any other command runs as written. Without `rtk` on `PATH` the stage passes.
+- `secret_guard.py` on PostToolUse for Bash: it masks credentials in the stdout and stderr of every Bash call, and names, emails and PII when the command is one that prints them, such as git history. It keeps every key of the tool output. When the filter fails, the output is withheld.
+
+### Changed
+- `secret_guard.py`: a Bash command that can print a credential is allowed as written and its output is masked after the call. The guard no longer wraps it in `set -o pipefail` and a pipe to `--filter`, and it no longer asks rtk whether it rewrites the command. `rtk git log`, `show`, `blame` and `shortlog` are denied with a message that gives the plain git form, because the compact output of rtk keeps author names in a shape the filter cannot find.
+- `claude/hooks/dispatch-bash.stages` runs `rtk-stage.py` in place of `rtk hook claude`, still as an optional stage.
+- `validate-bash.py` warns on `sed -i` with no suffix argument and on `cat -A`, the GNU forms that BSD tools read in another way, and gives the BSD form. It does not deny them.
+- `devwork/bin/task-protocol`: an unknown verb prints one line that names it and points to `-h`, and exits 1. The load probe asks for a line `BLOCKING_COUNT: <n>`, and that count wins over the count read from the headings.
+- `scout`, `extractor`, `archaeologist`, `builder` and `qa-gate` no longer list Grep and Glob; they search with `rg` through Bash. `scout` and `archaeologist` ask `phpq` first for a PHP declaration, call site or implementation, and use `rg` when it does not start.
+- `claude/skills/harness-work`: an edited agent definition is served one turn late, so a measured dispatch needs a load probe in its own turn first.
+
+### Fixed
+- `secret_guard.py` Write check: a write whose only findings are assignment- or host-shaped values passes when each value is code, a path that starts with `/`, `~` or `.`, a placeholder or a short value. A value with the shape of a real one is still denied.
+- `secret_guard.py` key-material rule: a search pattern, a `claude` prompt or a code line that names key material inside quotes, and names no path that exists, is no longer denied. A quoted glob or file flag, and a pipe into a shell, an interpreter or `xargs`, are still denied.
+- `secret_guard.py` environment rule: inline interpreter code under `env -i` that sets no secret-named variable is no longer denied as an environment dump.
+- `secret_guard.py`: the git history check skips `--git-dir`, `--work-tree` and `--namespace` with their values.
+- `gate.py`: a variable set from `$(mktemp ...)` resolves to the folder that `mktemp` creates, and the body of `for NAME in <words>; do ... done` over literal words is judged once for each word. A delete of such a target is judged by its real path, so a delete inside a temporary folder no longer waits for the owner's approval as a target the gate cannot resolve.
+- `task-protocol`: a BLOCKING heading that says none, with evidence bullets under it, counts 0 blocking gaps.
+
 ## 3.1.0 — 2026-12-01
 
 The shell hooks and hub tools are now Python ports, the hub tools carry English names, and the guards close holes that a wrapper, a line continuation or a loose name match left open. Two recording hooks, the read budget and the test-run record, are no longer shipped.
